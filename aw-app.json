@@ -1,0 +1,103 @@
+{
+  "manifest_version": 1,
+  "id": "browser-streamer",
+  "name": "Browser Streamer",
+  "version": "0.1.0",
+  "description": "Put any web page on YouTube Live. Point it at a URL, store your stream key in Secrets, and it broadcasts the page around the clock: it reloads the page on a timer you choose, starts by itself when the workspace comes up, and recovers on its own when the browser or the connection drops. Start, stop and check it from the command line.",
+  "tier": "inprocess",
+  "requires_ui_refresh": true,
+  "publisher": "TekFlox",
+  "resource_estimate": {
+    "cpu": "high",
+    "memory": "~1 GB",
+    "disk": "~1 GB"
+  },
+  "runtime": {
+    "python": ">=3.11",
+    "entrypoint": "streamer_app.plugin:BrowserStreamerPlugin",
+    "pip_requires": [],
+    "resources": {
+      "cpus": 4.0,
+      "mem_mb": 4096
+    },
+    "run_flags_needed": [
+      "--shm-size=1g"
+    ]
+  },
+  "permissions": [
+    "routes:register",
+    "containers:manage",
+    "watchdog:tasks",
+    "fs:workspace-data"
+  ],
+  "contributes": {
+    "routes": [
+      {
+        "prefix": "/api/apps/browser-streamer"
+      }
+    ]
+  },
+  "config_schema": {
+    "type": "object",
+    "properties": {
+      "page_url": {
+        "type": "string",
+        "default": "",
+        "description": "The web page to broadcast (http or https)."
+      },
+      "ingest_url": {
+        "type": "string",
+        "default": "rtmps://a.rtmps.youtube.com:443/live2",
+        "description": "RTMP(S) ingest URL. The default is YouTube's secure ingest; the stream key is appended to it."
+      },
+      "stream_key_secret": {
+        "type": "string",
+        "default": "youtube_stream_key",
+        "description": "NAME of the Secrets entry holding your YouTube stream key. Turn the approval gate off for that entry, or unattended start is impossible."
+      },
+      "reload_interval_s": {
+        "type": "integer",
+        "default": 0,
+        "minimum": 0,
+        "maximum": 86400,
+        "description": "Reload the page every N seconds without interrupting the stream. 0 turns reloading off."
+      },
+      "resolution": {
+        "type": "string",
+        "enum": ["1280x720", "1920x1080"],
+        "default": "1280x720",
+        "description": "Video size. 1080p needs a powerful machine; 720p is the safe default."
+      },
+      "fps": {
+        "type": "integer",
+        "default": 30,
+        "minimum": 5,
+        "maximum": 60,
+        "description": "Frames per second."
+      },
+      "bitrate_kbps": {
+        "type": "integer",
+        "default": 4500,
+        "minimum": 500,
+        "maximum": 20000,
+        "description": "Video bitrate in kbit/s. YouTube recommends at least 3000 for 720p30 and 5000 for 1080p30."
+      },
+      "stream_autostart": {
+        "type": "boolean",
+        "default": false,
+        "description": "Start streaming by itself whenever the workspace comes up."
+      }
+    },
+    "required": []
+  },
+  "dependencies": {
+    "apps": [
+      {
+        "id": "secrets",
+        "required": true,
+        "reason": "Holds the YouTube stream key; it is read from there and never stored by this app."
+      }
+    ]
+  },
+  "migrations": {}
+}

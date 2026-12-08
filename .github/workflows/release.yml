@@ -1,0 +1,34 @@
+name: Release
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Force bump kind"
+        type: choice
+        options: [major]
+
+jobs:
+  release:
+    # Moving ref: bumping app-release.yml in aw-marketplace propagates here
+    # automatically. Move to @v1 once aw-marketplace cuts a first tag.
+    #
+    # permissions here is the CEILING the called workflow's own
+    # `contents: write` request is checked against — this repo's default
+    # workflow permissions are read-only, so without this the run fails at
+    # startup (startup_failure, zero jobs) before ever reaching aw-marketplace.
+    permissions:
+      contents: write
+    uses: tekflox/aw-marketplace/.github/workflows/app-release.yml@master
+    with:
+      bump: ${{ inputs.bump || '' }}
+    # Explicit mapping, NOT `secrets: inherit`: the called workflow lives in
+    # tekflox/, this repo under a personal account, and inherit only crosses
+    # within one org/enterprise, so it delivers an empty MARKETPLACE_SYNC_TOKEN
+    # (release preflight then fails). Unset secrets pass as empty, which the
+    # called workflow already treats as "not provisioned".
+    secrets:
+      MARKETPLACE_SYNC_TOKEN: ${{ secrets.MARKETPLACE_SYNC_TOKEN }}
+      SKILLS_SYNC_TOKEN: ${{ secrets.SKILLS_SYNC_TOKEN }}

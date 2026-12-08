@@ -1,0 +1,350 @@
+"""Unit tests for container/supervisor.py: no docker, no Chromium, no ffmpeg.
+
+The pipeline is replaced by a fake so the state machine, backoff, session
+handling and the redaction rules are what is under test.
+"""
+import json
+import threading
+import urllib.request
+
+import pytest
+
+import supervisor as sup
+
+KEY = "fake-key-ABC123"
+GOOD = {
+    "page_url": "https://example.com/",
+    "ingest_url": "rtmps://a.example/live2",
+    "stream_key": KEY,
+    "reload_interval_s": 0,
+    "resolution": "1280x720",
+    "fps": 30,
+    "bitrate_kbps": 4500,
+}
+
+
+@pytest.fixture(autouse=True)
+def _clean_secrets():
+    sup.set_secrets()
+    yield
+    sup.set_secrets()
+
+
+class FakePipeline:
+    instances = []
+    fail_start = None
+    health_reason = None
+
+    def __init__(self, session, on_line):
+        self.session = session
+        self.on_line = on_line
+        self.sending = True
+        self.reloads = 0
+        self.navigated = []
+        self.stopped = False
+        FakePipeline.instances.append(self)
+
+    def start(self):
+        if FakePipeline.fail_start:
+            raise RuntimeError(FakePipeline.fail_start)
+
+    def health(self):
+        return FakePipeline.health_reason
+
+    def reload(self):
+        self.reloads += 1
+
+    def navigate(self, url):
+        self.navigated.append(url)
+
+    def stop(self):
+        self.stopped = True
+
+    def ffmpeg_count(self):
+        return 0 if self.stopped else 1
+
+
+@pytest.fixture
+def s(monkeypatch):
+    FakePipeline.instances = []
+    FakePipeline.fail_start = None
+    FakePipeline.health_reason = None
+    monkeypatch.setattr(sup, "Pipeline", FakePipeline)
+    return sup.Supervisor()
+
+
+def test_parse_session_ok_and_errors_never_echo_values():
+    assert sup.parse_session(dict(GOOD))["fps"] == 30
+    bad = [
+        ([], "JSON object"),
+        ({k: v for k, v in GOOD.items() if k != "fps"}, "missing field fps"),
+        ({**GOOD, "page_url": "ftp://x"}, "page_url"),
+        ({**GOOD, "ingest_url": "http://x"}, "ingest_url"),
+        ({**GOOD, "stream_key": ""}, "stream_key"),
+        ({**GOOD, "fps": 999}, "fps"),
+        ({**GOOD, "fps": True}, "fps"),
+        ({**GOOD, "resolution": "10x10"}, "resolution"),
+    ]
+    for body, fragment in bad:
+        with pytest.raises(sup.SessionError) as exc:
+            sup.parse_session(body)
+        assert fragment in str(exc.value) and KEY not in str(exc.value)
+
+
+def test_redact_exact_and_url_encoded():
+    sup.set_secrets("ab/cd", "")
+    assert sup.redact("rtmp://h/live/ab/cd and ab%2Fcd") == "rtmp://h/live/*** and ***"
+    sup.set_secrets()
+    assert sup.redact("untouched") == "untouched"
+
+
+def test_ffmpeg_argv_shape_cbr_keyframe_audio():
+    argv = sup.Pipeline.ffmpeg_argv(GOOD, 1280, 720)
+    j = " ".join(argv)
+    assert argv[-1] == f"rtmps://a.example/live2/{KEY}"
+    assert "-loglevel warning" in j and "-hide_banner" in j
+    assert "-b:v 4500k -minrate 4500k -maxrate 4500k" in j and "nal-hrd=cbr" in j
+    assert "-g 60" in j and "anullsrc" in j and "-c:a aac" in j and "-b:a 128k" in j and "-draw_mouse 0" in j
+    assert sup.Pipeline.chromium_argv(GOOD, 1280, 720)[-1] == GOOD["page_url"]
+
+
+def test_put_session_starts_and_is_idempotent(s):
+    snap = s.put_session(dict(GOOD))
+    assert snap["state"] == "starting" and "stream_key" not in json.dumps(snap)
+    s._tick()
+    s._tick()
+    assert s.state == "sending" and len(FakePipeline.instances) == 1
+    s.put_session(dict(GOOD))  # identical: no-op
+    assert len(FakePipeline.instances) == 1 and not FakePipeline.instances[0].stopped
+
+
+def test_page_only_change_applies_over_cdp_without_restart(s):
+    s.put_session(dict(GOOD))
+    s._tick()
+    s._tick()
+    pipe = FakePipeline.instances[0]
+    s.put_session({**GOOD, "page_url": "https://example.com/other", "reload_interval_s": 30})
+    assert pipe.navigated == ["https://example.com/other"] and not pipe.stopped
+    assert len(FakePipeline.instances) == 1 and s._next_reload_mono is not None
+    s.put_session({**GOOD, "fps": 24})  # anything else restarts the pipeline
+    assert pipe.stopped
+    s._tick()
+    assert len(FakePipeline.instances) == 2
+
+
+def test_navigate_failure_is_recorded_without_value(s):
+    s.put_session(dict(GOOD))
+    s._tick()
+    s._tick()
+    s.pipeline.navigate = lambda url: (_ for _ in ()).throw(RuntimeError("x"))
+    s.put_session({**GOOD, "page_url": "https://example.com/z"})
+    assert "page update failed" in s.last_error
+
+
+def test_failure_backoff_doubles_to_cap_and_one_pipeline_at_a_time(s, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(sup.time, "monotonic", lambda: clock[0])
+    s.put_session(dict(GOOD))
+    s._tick()
+    delays = []
+    for _ in range(8):
+        FakePipeline.health_reason = "ffmpeg exited"
+        s._tick()
+        assert s.state == "retrying" and s.pipeline is None
+        delays.append(s.next_retry_at - sup.time.time())
+        FakePipeline.health_reason = None
+        s._tick()  # before the retry time: nothing starts
+        assert s.pipeline is None
+        clock[0] += s.backoff + 100
+        s._tick()
+        assert s.pipeline is not None
+    rounded = [round(d) for d in delays]
+    assert rounded[:4] == [2, 4, 8, 16] and max(rounded) == 60
+    assert all(sum(1 for p in FakePipeline.instances if not p.stopped) <= 1 for _ in [0])
+
+
+def test_start_failure_is_retried_and_redacted(s):
+    FakePipeline.fail_start = f"cannot open {KEY}"
+    s.put_session(dict(GOOD))
+    s._tick()
+    assert s.state == "retrying" and KEY not in s.last_error and "***" in s.last_error
+
+
+def test_ffmpeg_line_surfaces_only_on_failure_and_is_redacted(s):
+    s.put_session(dict(GOOD))
+    s._tick()
+    s._tick()
+    s._on_ffmpeg_line(f"Error opening rtmps://a.example/live2/{KEY}")
+    assert s.last_error is None
+    FakePipeline.health_reason = "ffmpeg exited"
+    s._tick()
+    assert "ffmpeg exited" in s.last_error and KEY not in s.last_error
+
+
+def test_healthy_long_enough_resets_backoff(s, monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(sup.time, "monotonic", lambda: clock[0])
+    s.put_session(dict(GOOD))
+    s._tick()
+    FakePipeline.health_reason = "ffmpeg exited"
+    s._tick()
+    FakePipeline.health_reason = None
+    clock[0] += 100
+    s._tick()
+    s._tick()
+    assert s.attempt == 1 and s.backoff == 4
+    clock[0] += sup.HEALTHY_RESET_S + 1
+    s._tick()
+    assert s.attempt == 0 and s.backoff == sup.BACKOFF_MIN_S
+
+
+def test_reload_timer(s, monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(sup.time, "monotonic", lambda: clock[0])
+    s.put_session({**GOOD, "reload_interval_s": 30})
+    s._tick()
+    s._tick()
+    clock[0] += 31
+    s._tick()
+    assert s.pipeline.reloads == 1 and s.reload_count == 1
+    clock[0] += 5
+    s._tick()
+    assert s.pipeline.reloads == 1  # interval not elapsed again
+    s.pipeline.reload = lambda: (_ for _ in ()).throw(RuntimeError("x"))
+    clock[0] += 31
+    s._tick()
+    assert "reload failed" in s.last_error
+
+
+def test_reload_zero_never_reloads(s, monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(sup.time, "monotonic", lambda: clock[0])
+    s.put_session(dict(GOOD))
+    s._tick()
+    s._tick()
+    clock[0] += 100000
+    s._tick()
+    assert s.pipeline.reloads == 0
+
+
+def test_delete_session_goes_idle_and_stops_everything(s):
+    s.put_session(dict(GOOD))
+    s._tick()
+    pipe = s.pipeline
+    snap = s.delete_session()
+    assert snap["state"] == "idle" and pipe.stopped and s.pipeline is None
+    s._tick()  # a late tick must not restart anything
+    assert len(FakePipeline.instances) == 1
+    assert sup.redact(KEY) == KEY  # secrets forgotten
+
+
+def test_run_loop_survives_tick_errors_and_shutdown(s):
+    calls = []
+
+    def boom():
+        calls.append(1)
+        s._stop.set()
+        raise RuntimeError("x")
+
+    s._tick = boom
+    s.run()
+    assert calls == [1]
+    s.shutdown()
+
+
+def test_http_api_end_to_end(s):
+    server = sup.ThreadingHTTPServer(("127.0.0.1", 0), sup.make_handler(s))
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def call(method, path, body=None, raw=None):
+        data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
+        req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    try:
+        assert call("GET", "/healthz") == (200, {"ok": True, "api_version": sup.API_VERSION})
+        assert call("GET", "/nope")[0] == 404
+        assert call("PUT", "/nope", GOOD)[0] == 404 and call("DELETE", "/nope")[0] == 404
+        code, body = call("PUT", "/session", {**GOOD, "fps": 999})
+        assert code == 400 and "fps" in body["error"] and KEY not in json.dumps(body)
+        assert call("PUT", "/session", raw=b"{not json")[0] == 400
+        assert call("PUT", "/session", raw=b"")[0] == 400
+        code, body = call("PUT", "/session", GOOD)
+        assert code == 200 and KEY not in json.dumps(body)
+        code, body = call("GET", "/status")
+        assert body["session"]["page_url"] == GOOD["page_url"] and "stream_key" not in body["session"]
+        assert call("DELETE", "/session")[1]["state"] == "idle"
+    finally:
+        server.shutdown()
+
+
+def test_pipeline_health_and_helpers(monkeypatch):
+    class P:
+        def __init__(self, alive=True):
+            self.alive = alive
+            self.pid = 1
+
+        def poll(self):
+            return None if self.alive else 1
+
+    pl = sup.Pipeline(dict(GOOD), lambda line: None)
+    assert pl.health() == "Xvfb exited" and not pl.sending and pl.ffmpeg_count() == 0
+    pl.xvfb, pl.chromium, pl.ffmpeg = P(), P(False), P()
+    assert pl.health() == "Chromium exited"
+    pl.chromium = P()
+    pl.ffmpeg = P(False)
+    assert pl.health() == "ffmpeg exited"
+    pl.ffmpeg = P()
+    monkeypatch.setattr(sup.Pipeline, "cdp_alive", staticmethod(lambda: False))
+    pl.last_progress_at = sup.time.monotonic()
+    pl.started_at = sup.time.monotonic() - 10
+    assert pl.health() == "Chromium page not answering"
+    monkeypatch.setattr(sup.Pipeline, "cdp_alive", staticmethod(lambda: True))
+    assert pl.health() is None and pl.ffmpeg_count() == 1
+    pl.last_progress_at -= sup.STARTUP_GRACE_S + 1
+    assert pl.health() == "ffmpeg output stalled"
+    pl.progress_seen = True
+    assert pl.sending
+    # progress parsing only moves forward and ignores junk
+    import io
+
+    pl._read_progress(io.StringIO("out_time_us=5\nout_time_us=abc\nout_time_us=3\nframe=1\n"))
+    assert pl.out_time_us == 5
+    lines = []
+    pl._on_line = lines.append
+    pl._read_err(io.StringIO("a\n\nb\n"))
+    assert lines == ["a", "b"]
+    with pytest.raises(RuntimeError, match="nope"):
+        sup.Pipeline._wait(lambda: False, 0.01, "nope")
+
+
+def test_websocket_helpers_roundtrip():
+    import socket
+
+    a, b = socket.socketpair()
+    try:
+        payload = b"x" * 200
+        a.sendall(b"\x81\x7e" + len(payload).to_bytes(2, "big") + payload)
+        assert sup._ws_read_frame(b) == (1, payload)
+        a.sendall(b"\x81\x05hello")
+        assert sup._ws_read_frame(b) == (1, b"hello")
+        a.close()
+        with pytest.raises(ConnectionError):
+            sup._ws_read_frame(b)
+    finally:
+        b.close()
+
+
+def test_kill_group_none_and_dead_process():
+    sup._kill_group(None)
+    import subprocess
+
+    p = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    sup._kill_group(p)
+    assert p.poll() is not None
+    sup._kill_group(p)  # already reaped: must not raise

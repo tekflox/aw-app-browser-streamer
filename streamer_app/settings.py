@@ -1,0 +1,62 @@
+"""Config defaults and validation. Pure functions, no I/O."""
+from __future__ import annotations
+
+from urllib.parse import urlparse
+
+DEFAULT_INGEST_URL = "rtmps://a.rtmps.youtube.com:443/live2"
+DEFAULT_KEY_SECRET = "youtube_stream_key"
+RESOLUTIONS = ("1280x720", "1920x1080")
+API_VERSION = 1  # the container control API this plugin speaks
+
+DEFAULTS: dict = {
+    "page_url": "",
+    "ingest_url": DEFAULT_INGEST_URL,
+    "stream_key_secret": DEFAULT_KEY_SECRET,
+    "reload_interval_s": 0,
+    "resolution": "1280x720",
+    "fps": 30,
+    "bitrate_kbps": 4500,
+    "stream_autostart": False,
+}
+
+
+class SetupError(Exception):
+    """A configuration/environment problem retrying cannot fix. The message
+    always carries the fix, and never a secret value."""
+
+
+def effective(config: dict | None) -> dict:
+    cfg = dict(DEFAULTS)
+    for k, v in (config or {}).items():
+        if k in DEFAULTS and v is not None and v != "":
+            cfg[k] = v
+    return cfg
+
+
+def _int(cfg: dict, name: str, lo: int, hi: int) -> None:
+    v = cfg[name]
+    if isinstance(v, bool) or not isinstance(v, int) or not lo <= v <= hi:
+        raise SetupError(f"{name} must be a whole number between {lo} and {hi} (Settings, Browser Streamer)")
+
+
+def validate(config: dict | None) -> dict:
+    """Return the effective config or raise SetupError naming the fix."""
+    cfg = effective(config)
+    page = str(cfg["page_url"])
+    if urlparse(page).scheme not in ("http", "https") or not urlparse(page).netloc:
+        raise SetupError("page_url is missing or not an http(s) URL: set it in Settings, Browser Streamer")
+    if urlparse(str(cfg["ingest_url"])).scheme not in ("rtmp", "rtmps"):
+        raise SetupError("ingest_url must start with rtmp:// or rtmps:// (Settings, Browser Streamer)")
+    if not str(cfg["stream_key_secret"]).strip():
+        raise SetupError("stream_key_secret must name an aw-secrets entry (Settings, Browser Streamer)")
+    if cfg["resolution"] not in RESOLUTIONS:
+        raise SetupError(f"resolution must be one of {', '.join(RESOLUTIONS)} (Settings, Browser Streamer)")
+    _int(cfg, "reload_interval_s", 0, 86400)
+    _int(cfg, "fps", 5, 60)
+    _int(cfg, "bitrate_kbps", 500, 20000)
+    return cfg
+
+
+def public_view(cfg: dict) -> dict:
+    """Effective settings safe to show: everything except the (absent) key."""
+    return {k: cfg[k] for k in DEFAULTS}

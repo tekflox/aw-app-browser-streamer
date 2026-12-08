@@ -30,3 +30,12 @@ with ffprobe, `volumedetect`, `astats` and `signalstats`.
 | Listening sockets in the container | 8080 (control API) and 127.0.0.1:9222 (CDP) only |
 
 Not measured: YouTube's own handling of this audio (needs the live test channel).
+
+## Xvfb on the workspace engine (found while verifying the installed app)
+
+On the real workspace the container's `/tmp/.X11-unix` is root-owned and not
+writable by the non-root user, so Xvfb serves only its abstract socket. v0.2.1
+and v0.3.0 waited for the socket FILE and failed every start with "Xvfb did not
+start". v0.3.1 probes both socket kinds (and the image bakes the dir as 1777).
+Verified by simulating the root-owned dir locally: the full pipeline streams
+video and audio.

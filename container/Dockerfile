@@ -26,6 +26,11 @@ RUN apt-get update && \
 RUN groupadd -r -g 1200 seluser && \
     useradd -r -u 1200 -g seluser -m -d /home/seluser -s /bin/bash seluser
 
+# Xvfb's socket dir must be world-writable (1777) up front: on the workspace's
+# nested rootless engine a dir the supervisor creates itself at runtime is not
+# writable by the X server ("failed to bind listener", Xvfb never comes up).
+RUN mkdir -p -m 1777 /tmp/.X11-unix
+
 COPY supervisor.py /opt/streamer/supervisor.py
 
 ENV DISPLAY=:99 \

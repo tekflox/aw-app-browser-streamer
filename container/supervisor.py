@@ -332,7 +332,7 @@ class Pipeline:
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
-        self._wait(lambda: os.path.exists("/tmp/.X11-unix/X99"), 10, "Xvfb did not start")
+        self._wait(self.x_ready, 10, "Xvfb did not start")
 
         env = dict(os.environ, DISPLAY=DISPLAY)
         self.start_audio()
@@ -467,6 +467,25 @@ class Pipeline:
                 return
             time.sleep(0.25)
         raise RuntimeError(err)
+
+    @staticmethod
+    def x_ready() -> bool:
+        """The X server accepts connections. Checks the filesystem socket AND
+        the Linux abstract one: when /tmp/.X11-unix is not writable for us (it
+        is root-owned on the workspace engine) Xvfb serves the abstract socket
+        only, and every client (xcb) uses that just as well."""
+        num = DISPLAY.rsplit(":", 1)[-1].split(".")[0]
+        for addr in (f"/tmp/.X11-unix/X{num}", f"\0/tmp/.X11-unix/X{num}"):
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                sock.settimeout(1)
+                sock.connect(addr)
+                return True
+            except OSError:
+                continue
+            finally:
+                sock.close()
+        return False
 
     @staticmethod
     def cdp_alive() -> bool:

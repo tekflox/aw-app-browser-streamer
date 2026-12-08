@@ -487,3 +487,34 @@ def test_health_reports_pulse_exit():
     pl.audio_source = "pulse"
     pl.pulse = _Proc(False)
     assert pl.health() == "PulseAudio exited"
+
+
+def test_x_ready_accepts_filesystem_or_abstract_socket(monkeypatch):
+    seen = []
+
+    class FakeSock:
+        def __init__(self, *a):
+            pass
+
+        def settimeout(self, t):
+            pass
+
+        def connect(self, addr):
+            seen.append(addr)
+            if not addr.startswith("\0"):
+                raise OSError("no file socket")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(sup.socket, "socket", FakeSock)
+    monkeypatch.setattr(sup, "DISPLAY", ":99")
+    assert sup.Pipeline.x_ready()
+    assert seen == ["/tmp/.X11-unix/X99", "\0/tmp/.X11-unix/X99"]
+
+    class Dead(FakeSock):
+        def connect(self, addr):
+            raise OSError("refused")
+
+    monkeypatch.setattr(sup.socket, "socket", Dead)
+    assert not sup.Pipeline.x_ready()

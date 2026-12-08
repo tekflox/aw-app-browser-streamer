@@ -283,3 +283,23 @@ def test_container_api_success(monkeypatch):
     api.put_session({"a": 1})
     api.delete_session()
     assert [m for m, _ in seen] == ["GET", "PUT", "DELETE"]
+
+
+def test_setup_error_is_shared_between_workers(env, tmp_path):
+    c, *_ = env
+    c.set_desired("running")
+    c.setup_error = "secret 'k' does not exist"
+    other = ctl.Controller(
+        data_dir=str(tmp_path),
+        get_config=lambda: dict(CFG),
+        containers=FakeContainers(),
+        fetch_key=lambda n: KEY,
+        api_factory=lambda url: FakeApi(),
+    )
+    st = run(other.status())
+    assert st["state"] == "setup_error" and "does not exist" in st["last_error"]
+    c.setup_error = None
+    c.setup_error = None  # clearing twice is fine
+    assert other.setup_error is None
+    (tmp_path / "setup_error.json").write_text("{bad")
+    assert other.setup_error is None

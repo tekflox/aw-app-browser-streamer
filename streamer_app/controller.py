@@ -89,9 +89,36 @@ class Controller:
         self.containers = containers
         self.fetch_key = fetch_key
         self.api_factory = api_factory
-        self.setup_error: str | None = None
         self._lock = asyncio.Lock()
         os.makedirs(data_dir, exist_ok=True)
+
+    # ---- setup error (persisted: the leader's reconcile sets it, but the
+    # status request may be answered by any worker, each with its own memory)
+
+    @property
+    def _setup_path(self) -> str:
+        return os.path.join(self.data_dir, "setup_error.json")
+
+    @property
+    def setup_error(self) -> str | None:
+        try:
+            with open(self._setup_path, encoding="utf-8") as fh:
+                return json.load(fh).get("error") or None
+        except (OSError, ValueError):
+            return None
+
+    @setup_error.setter
+    def setup_error(self, message: str | None) -> None:
+        if message is None:
+            try:
+                os.unlink(self._setup_path)
+            except OSError:
+                pass
+            return
+        tmp = self._setup_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"error": message, "at": time.time()}, fh)
+        os.replace(tmp, self._setup_path)
 
     # ---- desired state (persisted)
 

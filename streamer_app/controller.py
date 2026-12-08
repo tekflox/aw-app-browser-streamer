@@ -37,7 +37,8 @@ STOPPED = "stopped"
 HTTP_TIMEOUT_S = 8.0
 
 # The session fields the container echoes back in /status (everything but the key).
-_SESSION_FIELDS = ("page_url", "ingest_url", "reload_interval_s", "resolution", "fps", "bitrate_kbps")
+_SESSION_FIELDS = ("page_url", "ingest_url", "reload_interval_s", "resolution", "fps", "bitrate_kbps",
+                   "audio_enabled", "audio_volume")
 
 
 class ContainerApi:
@@ -297,4 +298,5 @@ class Controller:
             "reload_count": snap.get("reload_count", 0),
             "last_reload_at": snap.get("last_reload_at"),
             "ffmpeg_processes": snap.get("ffmpeg_processes", 0),
+            "audio_source": snap.get("audio_source"),
         }

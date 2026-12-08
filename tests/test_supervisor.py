@@ -20,6 +20,8 @@ GOOD = {
     "resolution": "1280x720",
     "fps": 30,
     "bitrate_kbps": 4500,
+    "audio_enabled": True,
+    "audio_volume": 100,
 }
 
 
@@ -34,6 +36,7 @@ class FakePipeline:
     instances = []
     fail_start = None
     health_reason = None
+    audio_ok = True
 
     def __init__(self, session, on_line):
         self.session = session
@@ -42,6 +45,8 @@ class FakePipeline:
         self.reloads = 0
         self.navigated = []
         self.stopped = False
+        self.audio_source = "pulse"
+        self.audio_calls = []
         FakePipeline.instances.append(self)
 
     def start(self):
@@ -57,6 +62,10 @@ class FakePipeline:
     def navigate(self, url):
         self.navigated.append(url)
 
+    def set_audio(self, session):
+        self.audio_calls.append((session["audio_enabled"], session["audio_volume"]))
+        return FakePipeline.audio_ok
+
     def stop(self):
         self.stopped = True
 
@@ -69,6 +78,7 @@ def s(monkeypatch):
     FakePipeline.instances = []
     FakePipeline.fail_start = None
     FakePipeline.health_reason = None
+    FakePipeline.audio_ok = True
     monkeypatch.setattr(sup, "Pipeline", FakePipeline)
     return sup.Supervisor()
 
@@ -84,6 +94,11 @@ def test_parse_session_ok_and_errors_never_echo_values():
         ({**GOOD, "fps": 999}, "fps"),
         ({**GOOD, "fps": True}, "fps"),
         ({**GOOD, "resolution": "10x10"}, "resolution"),
+        ({**GOOD, "audio_volume": 201}, "audio_volume"),
+        ({**GOOD, "audio_volume": -1}, "audio_volume"),
+        ({**GOOD, "audio_volume": True}, "audio_volume"),
+        ({**GOOD, "audio_enabled": "yes"}, "audio_enabled"),
+        ({k: v for k, v in GOOD.items() if k != "audio_volume"}, "missing field audio_volume"),
     ]
     for body, fragment in bad:
         with pytest.raises(sup.SessionError) as exc:
@@ -348,3 +363,127 @@ def test_kill_group_none_and_dead_process():
     sup._kill_group(p)
     assert p.poll() is not None
     sup._kill_group(p)  # already reaped: must not raise
+
+
+def test_audio_argv_pulse_vs_silent_fallback():
+    on = " ".join(sup.Pipeline.ffmpeg_argv(GOOD, 1280, 720, audio=True))
+    assert "-f pulse" in on and "streamer.monitor" in on and "anullsrc" not in on
+    assert f"adelay={sup.AUDIO_DELAY_MS}:all=1" in on and "-c:a aac -b:a 128k -ar 44100 -ac 2" in on
+    off = " ".join(sup.Pipeline.ffmpeg_argv(GOOD, 1280, 720))
+    assert "anullsrc" in off and "pulse" not in off
+    assert "--mute-audio" not in sup.Pipeline.chromium_argv(GOOD, 1280, 720)
+
+
+@pytest.mark.parametrize(
+    "enabled, vol, want",
+    [(True, 100, (100, False)), (True, 0, (0, True)), (False, 150, (150, True)), (True, 200, (200, False))],
+)
+def test_effective_sink_state_mute_rules(enabled, vol, want):
+    assert sup.effective_sink_state({"audio_enabled": enabled, "audio_volume": vol}) == want
+
+
+def test_apply_sink_state_uses_db_not_cubic_percent(monkeypatch):
+    calls = []
+    monkeypatch.setattr(sup, "pactl", lambda *a, **k: calls.append(a) or True)
+    assert sup.apply_sink_state({"audio_enabled": True, "audio_volume": 50})
+    assert calls[0] == ("set-sink-volume", "streamer", "-6.02dB") and calls[1][-1] == "0"
+    calls.clear()
+    sup.apply_sink_state({"audio_enabled": True, "audio_volume": 200})
+    assert calls[0][-1] == "6.02dB"
+    calls.clear()
+    sup.apply_sink_state({"audio_enabled": False, "audio_volume": 100})
+    assert calls[0][-1] == "0.00dB" and calls[1][-1] == "1"
+    calls.clear()
+    sup.apply_sink_state({"audio_enabled": True, "audio_volume": 0})
+    assert calls[0][-1] == "-60dB" and calls[1][-1] == "1"
+    monkeypatch.setattr(sup, "pactl", lambda *a, **k: False)
+    assert not sup.apply_sink_state(dict(GOOD))
+
+
+def test_pactl_wrapper(monkeypatch):
+    class R:
+        returncode = 0
+
+    monkeypatch.setattr(sup.subprocess, "run", lambda *a, **k: R())
+    assert sup.pactl("info")
+    R.returncode = 1
+    assert not sup.pactl("info")
+
+    def boom(*a, **k):
+        raise FileNotFoundError
+
+    monkeypatch.setattr(sup.subprocess, "run", boom)
+    assert not sup.pactl("info")
+
+
+def test_audio_change_is_applied_live_without_restart(s):
+    s.put_session(dict(GOOD))
+    s._tick()
+    s._tick()
+    pipe = FakePipeline.instances[0]
+    s.put_session({**GOOD, "audio_volume": 50})
+    s.put_session({**GOOD, "audio_volume": 50, "audio_enabled": False})
+    assert pipe.audio_calls == [(True, 50), (False, 50)]
+    assert not pipe.stopped and len(FakePipeline.instances) == 1
+
+
+def test_audio_change_restarts_pipeline_when_pactl_cannot_apply_it(s):
+    s.put_session(dict(GOOD))
+    s._tick()
+    s._tick()
+    FakePipeline.audio_ok = False
+    s.put_session({**GOOD, "audio_volume": 10})
+    assert FakePipeline.instances[0].stopped
+    s._tick()
+    assert len(FakePipeline.instances) == 2
+
+
+def test_snapshot_reports_audio_source(s):
+    assert s.snapshot()["audio_source"] is None
+    s.put_session(dict(GOOD))
+    s._tick()
+    assert s.snapshot()["audio_source"] == "pulse"
+    assert s.snapshot()["session"]["audio_volume"] == 100
+
+
+class _Proc:
+    def __init__(self, alive=True):
+        self.alive, self.pid = alive, 1
+
+    def poll(self):
+        return None if self.alive else 1
+
+
+def test_start_audio_success_and_fallback(monkeypatch, tmp_path):
+    monkeypatch.setattr(sup, "PULSE_DIR", str(tmp_path / "p"))
+    monkeypatch.setattr(sup.subprocess, "Popen", lambda *a, **k: _Proc())
+    monkeypatch.setattr(sup, "pactl", lambda *a, **k: True)
+    pl = sup.Pipeline(dict(GOOD), lambda line: None)
+    pl.start_audio()
+    assert pl.audio_source == "pulse" and pl.pulse is not None
+    assert pl.set_audio(dict(GOOD))
+    # sink setup fails -> silent fallback, no half-started daemon left behind
+    killed = []
+    monkeypatch.setattr(sup, "_kill_group", lambda p, *a: killed.append(p))
+    monkeypatch.setattr(sup, "pactl", lambda *a, **k: False)
+    monkeypatch.setattr(sup.Pipeline, "_wait", staticmethod(lambda c, t, e: None))
+    pl2 = sup.Pipeline(dict(GOOD), lambda line: None)
+    pl2.start_audio()
+    assert pl2.audio_source == "silent" and pl2.pulse is None and killed
+    assert not pl2.set_audio(dict(GOOD))
+    # pulseaudio binary missing -> same fallback
+    def nobin(*a, **k):
+        raise FileNotFoundError
+
+    monkeypatch.setattr(sup.subprocess, "Popen", nobin)
+    pl3 = sup.Pipeline(dict(GOOD), lambda line: None)
+    pl3.start_audio()
+    assert pl3.audio_source == "silent"
+
+
+def test_health_reports_pulse_exit():
+    pl = sup.Pipeline(dict(GOOD), lambda line: None)
+    pl.xvfb, pl.chromium, pl.ffmpeg = _Proc(), _Proc(), _Proc()
+    pl.audio_source = "pulse"
+    pl.pulse = _Proc(False)
+    assert pl.health() == "PulseAudio exited"

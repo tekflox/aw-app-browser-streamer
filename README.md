@@ -30,6 +30,8 @@ aw-workspace-cli browser-streamer stop
 | `resolution` | `1280x720` | or `1920x1080` (see Limits) |
 | `fps` | `30` | |
 | `bitrate_kbps` | `4500` | constant bitrate; YouTube recommends 3000+ for 720p30, 5000+ for 1080p30 |
+| `audio_enabled` | `true` | stream the sound the page plays; `false` sends silence |
+| `audio_volume` | `100` | 0 to 200, percent of linear amplitude (50 = -6 dB, 200 = +6 dB, may clip); `0` mutes |
 | `stream_autostart` | `false` | start when the workspace comes up |
 
 ## Status
@@ -61,8 +63,18 @@ aw-secrets --key--> plugin (memory) --PUT /session--> supervisor (memory) --argv
   `<workspace>/.aw-workspace/data/browser-streamer/` and a leader-only tick
   (every 15 s) makes the container match it. `stop` writes `stopped` first, then
   deletes the session, then stops the container.
-* Audio is a silent AAC track (YouTube Live ingest wants an audio stream).
-  Page audio is not captured in v1.
+* Audio: the container runs PulseAudio (as the non-root user, unix socket only,
+  no port) with one null sink. Chromium plays into it and ffmpeg records the
+  sink's `.monitor` (AAC 128k, 44.1 kHz stereo). The monitor is a clocked source
+  that yields silence when nothing plays, so the ingest never starves. If
+  PulseAudio cannot start, the stream falls back to a silent AAC track and
+  `/status` reports `audio_source: "silent"` (`"pulse"` normally).
+* `audio_enabled` and `audio_volume` are applied live with `pactl` on the sink
+  (muting the sink silences its monitor); ffmpeg is not restarted and the RTMP
+  connection stays up. If `pactl` fails, the pipeline restarts instead. The
+  recorded audio is delayed by a constant 215 ms (`STREAMER_AUDIO_DELAY_MS`)
+  because Chromium's paint to x11grab path lags its audio by that much.
+* Page reloads (CDP) do not drop audio; the sink outlives the page.
 
 ## The stream key
 
@@ -75,7 +87,7 @@ every stored error goes through an exact-string redaction first.
 ## Limits (v1)
 
 * One stream. No window (CLI and the standard Settings form only).
-* No page or microphone audio; no logged-in source pages (no VNC, no persistent
+* Page audio only (no microphone, no per-tab mixing); no logged-in source pages (no VNC, no persistent
   profile); no YouTube broadcast creation or scheduling.
 * The container control API has no auth beyond network isolation (same posture
   as the browser app's CDP port).

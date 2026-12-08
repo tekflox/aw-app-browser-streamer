@@ -12,6 +12,8 @@ RUN apt-get update && \
     chromium \
     xvfb \
     ffmpeg \
+    pulseaudio \
+    pulseaudio-utils \
     python3 \
     curl \
     procps \

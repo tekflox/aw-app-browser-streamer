@@ -85,6 +85,18 @@
         "maximum": 20000,
         "description": "Video bitrate in kbit/s. YouTube recommends at least 3000 for 720p30 and 5000 for 1080p30."
       },
+      "audio_enabled": {
+        "type": "boolean",
+        "default": true,
+        "description": "Stream the sound the page plays. Off sends silence."
+      },
+      "audio_volume": {
+        "type": "integer",
+        "default": 100,
+        "minimum": 0,
+        "maximum": 200,
+        "description": "Audio level in percent (0 mutes, 100 is unchanged, up to 200). Applied live, the stream is not restarted."
+      },
       "stream_autostart": {
         "type": "boolean",
         "default": false,

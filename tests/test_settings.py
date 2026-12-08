@@ -31,6 +31,10 @@ def test_public_view_has_no_key_field():
         ({"bitrate_kbps": 10}, "bitrate_kbps"),
         ({"reload_interval_s": -1}, "reload_interval_s"),
         ({"reload_interval_s": True}, "reload_interval_s"),
+        ({"audio_volume": 201}, "audio_volume"),
+        ({"audio_volume": -1}, "audio_volume"),
+        ({"audio_volume": "loud"}, "audio_volume"),
+        ({"audio_enabled": "yes"}, "audio_enabled"),
     ],
 )
 def test_validate_rejects_and_names_the_fix(patch, fragment):
@@ -38,3 +42,11 @@ def test_validate_rejects_and_names_the_fix(patch, fragment):
     with pytest.raises(SetupError) as exc:
         settings.validate({**GOOD, **patch})
     assert fragment in str(exc.value)
+
+
+def test_audio_defaults_and_mute_values_are_valid():
+    cfg = settings.validate(GOOD)
+    assert cfg["audio_enabled"] is True and cfg["audio_volume"] == 100
+    assert settings.validate({**GOOD, "audio_volume": 0})["audio_volume"] == 0
+    assert settings.validate({**GOOD, "audio_enabled": False})["audio_enabled"] is False
+    assert settings.validate({**GOOD, "audio_volume": 200})["audio_volume"] == 200

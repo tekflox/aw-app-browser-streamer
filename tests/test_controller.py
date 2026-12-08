@@ -35,7 +35,7 @@ class FakeApi:
         self.snap = {"state": "idle", "session": None, "attempt": 0}
         self.puts = []
         self.deleted = 0
-        self.health = {"ok": True, "api_version": 1}
+        self.health = {"ok": True, "api_version": 2}
         self.down = False
 
     def healthz(self):
@@ -303,3 +303,15 @@ def test_setup_error_is_shared_between_workers(env, tmp_path):
     assert other.setup_error is None
     (tmp_path / "setup_error.json").write_text("{bad")
     assert other.setup_error is None
+
+
+def test_audio_settings_reach_the_session_and_a_change_reputs(env):
+    c, _, api, config, keys = env
+    run(c.start())
+    run(c.reconcile())
+    assert api.puts[0]["audio_enabled"] is True and api.puts[0]["audio_volume"] == 100
+    config["audio_volume"] = 40
+    config["audio_enabled"] = False
+    run(c.reconcile())
+    assert len(api.puts) == 2
+    assert api.puts[1]["audio_volume"] == 40 and api.puts[1]["audio_enabled"] is False

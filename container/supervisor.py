@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import shutil
 import signal
@@ -37,12 +38,20 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-API_VERSION = 1
+API_VERSION = 2  # v2: session carries audio_enabled + audio_volume
 
 DISPLAY = os.environ.get("DISPLAY", ":99")
 PORT = int(os.environ.get("STREAMER_PORT", "8080"))
 CDP_PORT = 9222
 PROFILE_DIR = "/tmp/streamer-profile"
+# Audio: a PulseAudio daemon with one null sink, reachable only through a unix
+# socket in a private dir (no TCP module is ever loaded, so no port opens).
+PULSE_DIR = "/tmp/streamer-pulse"
+PULSE_SOCKET = PULSE_DIR + "/native"
+PULSE_SINK = "streamer"
+# Chromium's paint -> x11grab path lags its audio by ~0.2 s (measured with a
+# flash+beep page), so the audio is delayed by the same constant to line up.
+AUDIO_DELAY_MS = int(os.environ.get("STREAMER_AUDIO_DELAY_MS", "215"))
 
 BACKOFF_MIN_S = float(os.environ.get("STREAMER_BACKOFF_MIN_S", "2"))
 BACKOFF_MAX_S = float(os.environ.get("STREAMER_BACKOFF_MAX_S", "60"))
@@ -61,6 +70,8 @@ SESSION_FIELDS = (
     "resolution",
     "fps",
     "bitrate_kbps",
+    "audio_enabled",
+    "audio_volume",
 )
 
 
@@ -126,6 +137,11 @@ def parse_session(body: dict) -> dict:
         v = out[name]
         if isinstance(v, bool) or not isinstance(v, int) or not lo <= v <= hi:
             raise SessionError(f"field {name} must be an integer in {lo}..{hi}")
+    if not isinstance(out["audio_enabled"], bool):
+        raise SessionError("field audio_enabled must be a boolean")
+    v = out["audio_volume"]
+    if isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= 200:
+        raise SessionError("field audio_volume must be an integer in 0..200")
     if out["resolution"] not in RESOLUTIONS:
         raise SessionError("field resolution is not supported")
     return out
@@ -218,8 +234,40 @@ def cdp_page_ws() -> str:
     raise RuntimeError("no page target")
 
 
+def pulse_env() -> dict:
+    return dict(os.environ, PULSE_SERVER="unix:" + PULSE_SOCKET, XDG_RUNTIME_DIR=PULSE_DIR)
+
+
+def effective_sink_state(session: dict) -> tuple[int, bool]:
+    """(volume percent, muted) the sink should have for this session.
+    Muting the null sink silences its .monitor, which is what ffmpeg records."""
+    vol = int(session["audio_volume"])
+    return vol, (not session["audio_enabled"]) or vol == 0
+
+
+def pactl(*args: str, timeout: float = 5.0) -> bool:
+    try:
+        r = subprocess.run(
+            ["pactl", *args], env=pulse_env(), capture_output=True, timeout=timeout, check=False
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return r.returncode == 0
+
+
+def apply_sink_state(session: dict) -> bool:
+    """Set the sink volume/mute with pactl (live, no ffmpeg restart)."""
+    vol, muted = effective_sink_state(session)
+    # Percent of LINEAR amplitude (100 = unchanged, 50 = -6 dB, 200 = +6 dB).
+    # pactl's own "%" is a cubic scale, so the level is passed in dB instead.
+    level = f"{20 * math.log10(vol / 100):.2f}dB" if vol > 0 else "-60dB"
+    ok = pactl("set-sink-volume", PULSE_SINK, level)
+    ok = pactl("set-sink-mute", PULSE_SINK, "1" if muted else "0") and ok
+    return ok
+
+
 # --------------------------------------------------------------------------
-# the pipeline: Xvfb + chromium + ffmpeg
+# the pipeline: Xvfb + pulseaudio + chromium + ffmpeg
 # --------------------------------------------------------------------------
 
 
@@ -255,6 +303,8 @@ class Pipeline:
         self.session = session
         self._on_line = on_line
         self.xvfb: subprocess.Popen | None = None
+        self.pulse: subprocess.Popen | None = None
+        self.audio_source = "silent"  # "pulse" | "silent" (fallback)
         self.chromium: subprocess.Popen | None = None
         self.ffmpeg: subprocess.Popen | None = None
         self.started_at = time.monotonic()
@@ -285,6 +335,9 @@ class Pipeline:
         self._wait(lambda: os.path.exists("/tmp/.X11-unix/X99"), 10, "Xvfb did not start")
 
         env = dict(os.environ, DISPLAY=DISPLAY)
+        self.start_audio()
+        if self.audio_source == "pulse":
+            env.update(pulse_env())
         self.chromium = subprocess.Popen(
             self.chromium_argv(s, w, h),
             env=env,
@@ -295,7 +348,7 @@ class Pipeline:
         self._wait(self.cdp_alive, 30, "Chromium did not come up")
 
         self.ffmpeg = subprocess.Popen(
-            self.ffmpeg_argv(s, w, h),
+            self.ffmpeg_argv(s, w, h, audio=self.audio_source == "pulse"),
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -309,6 +362,39 @@ class Pipeline:
             t = threading.Thread(target=target, args=(stream,), daemon=True)
             t.start()
             self._threads.append(t)
+
+    def start_audio(self) -> None:
+        """Bring up PulseAudio + the null sink. Any failure falls back to the
+        silent track so the ingest is never starved (audio_source says which)."""
+        shutil.rmtree(PULSE_DIR, ignore_errors=True)
+        try:
+            os.makedirs(PULSE_DIR, mode=0o700, exist_ok=True)
+            self.pulse = subprocess.Popen(
+                [
+                    "pulseaudio", "-n", "--daemonize=no", "--exit-idle-time=-1",
+                    "--disable-shm=yes", "--log-target=stderr", "--log-level=error",
+                    f"--load=module-native-protocol-unix socket={PULSE_SOCKET} auth-anonymous=1",
+                    f"--load=module-null-sink sink_name={PULSE_SINK} "
+                    "sink_properties=device.description=BrowserStreamer",
+                ],
+                env=pulse_env(),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            self._wait(lambda: pactl("info"), 8, "PulseAudio did not start")
+            if not (pactl("set-default-sink", PULSE_SINK) and apply_sink_state(self.session)):
+                raise RuntimeError("PulseAudio sink setup failed")
+            self.audio_source = "pulse"
+        except Exception as exc:  # noqa: BLE001
+            log(f"audio unavailable, streaming a silent track ({type(exc).__name__})")
+            _kill_group(self.pulse)
+            self.pulse = None
+            self.audio_source = "silent"
+
+    def set_audio(self, session: dict) -> bool:
+        """Apply volume/mute live. False when it cannot be done in place."""
+        return self.audio_source == "pulse" and apply_sink_state(session)
 
     @staticmethod
     def chromium_argv(s: dict, w: int, h: int) -> list[str]:
@@ -329,7 +415,6 @@ class Pipeline:
             "--disable-session-crashed-bubble",
             "--noerrdialogs",
             "--hide-scrollbars",
-            "--mute-audio",
             "--autoplay-policy=no-user-gesture-required",
             "--force-device-scale-factor=1",
             "--force-color-profile=srgb",
@@ -344,7 +429,7 @@ class Pipeline:
         ]
 
     @staticmethod
-    def ffmpeg_argv(s: dict, w: int, h: int) -> list[str]:
+    def ffmpeg_argv(s: dict, w: int, h: int, audio: bool = False) -> list[str]:
         fps = s["fps"]
         br = s["bitrate_kbps"]
         out = s["ingest_url"].rstrip("/") + "/" + s["stream_key"]
@@ -355,12 +440,19 @@ class Pipeline:
             "-nostats",
             "-progress", "pipe:1",
             "-f", "x11grab", "-draw_mouse", "0", "-framerate", str(fps), "-video_size", f"{w}x{h}", "-i", DISPLAY,
-            "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
+            *(
+                # The null sink's monitor is a clocked, always-flowing source
+                # (silence when nothing plays), so the ingest never starves.
+                ["-thread_queue_size", "512", "-f", "pulse", "-ac", "2", "-ar", "44100", "-i", PULSE_SINK + ".monitor"]
+                if audio
+                else ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
+            ),
             "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
             "-pix_fmt", "yuv420p",
             "-b:v", f"{br}k", "-minrate", f"{br}k", "-maxrate", f"{br}k", "-bufsize", f"{br * 2}k",
             "-x264-params", "nal-hrd=cbr",
             "-g", str(fps * 2), "-keyint_min", str(fps * 2), "-sc_threshold", "0",
+            *(["-af", f"adelay={AUDIO_DELAY_MS}:all=1,aresample=async=1000"] if audio else []),
             "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
             "-f", "flv", out,
         ]
@@ -409,6 +501,8 @@ class Pipeline:
         """None when healthy, else a short reason (never contains the key)."""
         if self.xvfb is None or self.xvfb.poll() is not None:
             return "Xvfb exited"
+        if self.audio_source == "pulse" and (self.pulse is None or self.pulse.poll() is not None):
+            return "PulseAudio exited"
         if self.chromium is None or self.chromium.poll() is not None:
             return "Chromium exited"
         if self.ffmpeg is None or self.ffmpeg.poll() is not None:
@@ -440,11 +534,11 @@ class Pipeline:
     def stop(self) -> None:
         # Order matters: stop the sender first so Chromium dying never
         # produces a half-garbage final frame on a still-live connection.
-        for proc in (self.ffmpeg, self.chromium, self.xvfb):
+        for proc in (self.ffmpeg, self.chromium, self.pulse, self.xvfb):
             _kill_group(proc)
         for t in self._threads:
             t.join(timeout=2)
-        self.ffmpeg = self.chromium = self.xvfb = None
+        self.ffmpeg = self.chromium = self.pulse = self.xvfb = None
 
 
 # --------------------------------------------------------------------------
@@ -498,8 +592,16 @@ class Supervisor:
             only_page = (
                 old is not None
                 and self.pipeline is not None
-                and all(old[k] == new[k] for k in SESSION_FIELDS if k not in ("page_url", "reload_interval_s"))
+                and all(
+                    old[k] == new[k]
+                    for k in SESSION_FIELDS
+                    if k not in ("page_url", "reload_interval_s", "audio_enabled", "audio_volume")
+                )
             )
+            # volume/mute is applied in place with pactl; if that fails the
+            # pipeline is restarted instead
+            if only_page and any(old[k] != new[k] for k in ("audio_enabled", "audio_volume")):
+                only_page = self.pipeline.set_audio(new)
             self.session = new
             if only_page:
                 # Applied over CDP; ffmpeg and its RTMP connection are untouched.
@@ -549,6 +651,7 @@ class Supervisor:
                 "reload_count": self.reload_count,
                 "last_reload_at": self.last_reload_at,
                 "ffmpeg_processes": self.pipeline.ffmpeg_count() if self.pipeline else 0,
+                "audio_source": self.pipeline.audio_source if self.pipeline else None,
             }
 
     # ---- internals

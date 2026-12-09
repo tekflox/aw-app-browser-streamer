@@ -64,6 +64,7 @@ class FakePipeline:
         self.navigated.append(url)
 
     navigate_session = sup.Pipeline.navigate_session
+    start_url = staticmethod(sup.Pipeline.start_url)
 
     def set_audio(self, session):
         self.audio_calls.append((session["audio_enabled"], session["audio_volume"]))
@@ -616,3 +617,170 @@ def test_unresolvable_workspace_host_is_a_setup_error(monkeypatch):
         sup.parse_session({**GUARDED})
     monkeypatch.setenv("AW_WORKSPACE_HOST", "ws-host")
     assert sup.parse_session({**GUARDED})["page_guard"] == "heartbeat"
+
+
+# ---- auth relay (page_auth_key)
+
+PAGE_KEY = "page-key-XYZ789"
+AUTHED = {**GOOD, "page_guard": "heartbeat", "page_url": "https://api.example.com/api/apps/office/broadcast/",
+          "page_auth_key": PAGE_KEY}
+
+
+def test_parse_session_page_auth_key_rules():
+    assert sup.parse_session(dict(GOOD))["page_auth_key"] is None
+    assert sup.parse_session(dict(AUTHED))["page_auth_key"] == PAGE_KEY
+    for patch, field in (
+        ({"page_url": "http://api.example.com/b/"}, "https"),
+        ({"page_guard": "off"}, "heartbeat"),
+        ({"page_url": "https://api.example.com/b/?x=1"}, "query"),
+        ({"page_auth_key": ""}, "page_auth_key"),
+        ({"page_auth_key": 5}, "page_auth_key"),
+    ):
+        with pytest.raises(sup.SessionError) as e:
+            sup.parse_session({**AUTHED, **patch})
+        assert field in str(e.value) and PAGE_KEY not in str(e.value)
+
+
+def test_authed_session_frames_and_opens_the_relay_not_the_remote_page():
+    html, origin = sup.shell_page(AUTHED)
+    assert origin == f"http://127.0.0.1:{sup.RELAY_PORT}"
+    assert "api.example.com" not in html and PAGE_KEY not in html
+    assert sup.Pipeline.start_url(AUTHED) == sup.SHELL_URL
+    assert sup.Pipeline.start_url({**AUTHED, "page_guard": "off"}) == sup.RELAY_URL
+
+
+def test_key_is_write_only_and_redacted(s):
+    s.put_session(sup.parse_session(dict(AUTHED)))
+    snap = s.snapshot()
+    assert snap["session"]["page_auth"] is True
+    assert PAGE_KEY not in json.dumps(snap) and "page_auth_key" not in snap["session"]
+    assert sup.redact(f"boom {PAGE_KEY}") == "boom ***"
+
+
+def test_changing_only_the_key_restarts_the_pipeline(s):
+    s.put_session(sup.parse_session(dict(AUTHED)))
+    s._tick()
+    first = s.pipeline
+    s.put_session(sup.parse_session({**AUTHED, "page_auth_key": "rotated-key"}))
+    assert first.stopped and s.pipeline is None
+
+
+def test_relay_target_stays_inside_the_prefix():
+    page = "https://api.example.com/api/apps/office/broadcast/"
+    t = sup.relay_target
+    assert t(page, "/") == "https://api.example.com/api/apps/office/broadcast/"
+    assert t(page, "/state?x=1") == "https://api.example.com/api/apps/office/broadcast/state?x=1"
+    assert t("https://h.example/", "/a.js") == "https://h.example/a.js"
+    for bad in ("/../x", "/%2e%2e/x", "/a/%2E%2E/b", "//evil.com/", "x", "/a\\b", "/./"):
+        assert t(page, bad) is None
+
+
+class _Upstream:
+    """A stand-in for the remote edge: records requests, answers from a script."""
+
+    def __init__(self, monkeypatch, status=200, headers=None, body=b"<html>ok</html>", exc=None):
+        self.requests = []
+        up = self
+
+        class Conn:
+            def __init__(self, host, port, timeout=None):
+                up.host, up.port = host, port
+
+            def request(self, method, path, headers=None):
+                if exc:
+                    raise exc
+                up.requests.append((method, path, headers))
+
+            def getresponse(self):
+                class R:
+                    status = up_status
+
+                    def getheader(self, name):
+                        return (headers or {}).get(name)
+
+                    def read(self, n=None):
+                        return body[:n] if n else body
+
+                return R()
+
+            def close(self):
+                pass
+
+        up_status = status
+        monkeypatch.setattr(sup.http.client, "HTTPSConnection", Conn)
+
+
+def _relay(s):
+    server = sup.ThreadingHTTPServer(("127.0.0.1", 0), sup.make_relay_handler(s))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.server_address[1]
+
+    def call(method, path):
+        req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status, r.read(), dict(r.headers)
+        except urllib.error.HTTPError as e:
+            return e.code, e.read(), dict(e.headers)
+
+    return server, call
+
+
+def test_relay_adds_the_key_and_passes_a_clean_response(s, monkeypatch):
+    up = _Upstream(monkeypatch, headers={"content-type": "text/html", "Set-Cookie": "a=b",
+                                         "content-security-policy": "frame-ancestors http://127.0.0.1:8081"})
+    s.put_session(sup.parse_session(dict(AUTHED)))
+    server, call = _relay(s)
+    try:
+        code, body, headers = call("GET", "/state?q=1")
+        assert code == 200 and body == b"<html>ok</html>"
+        assert "frame-ancestors" in headers["content-security-policy"] if "content-security-policy" in headers else \
+            "frame-ancestors" in headers["Content-Security-Policy"]
+        assert "Set-Cookie" not in headers
+        (method, path, sent), = up.requests
+        assert (method, path) == ("GET", "/api/apps/office/broadcast/state?q=1")
+        assert sent["X-Api-Key"] == PAGE_KEY and "Mozilla" in sent["User-Agent"]
+        assert up.host == "api.example.com" and up.port == 443
+        assert PAGE_KEY not in json.dumps({k: v for k, v in sent.items() if k != "X-Api-Key"})
+    finally:
+        server.shutdown()
+
+
+@pytest.mark.parametrize("status", [301, 302, 401, 403, 404, 500])
+def test_relay_collapses_every_non_2xx_to_a_bare_502(s, monkeypatch, status):
+    _Upstream(monkeypatch, status=status, headers={"Location": "https://other.example/"}, body=b"leak")
+    s.put_session(sup.parse_session(dict(AUTHED)))
+    server, call = _relay(s)
+    try:
+        code, body, headers = call("GET", "/")
+        assert code == 502 and body == b"" and "Location" not in headers
+    finally:
+        server.shutdown()
+
+
+def test_relay_unreachable_upstream_is_a_bare_502(s, monkeypatch):
+    _Upstream(monkeypatch, exc=OSError("down"))
+    s.put_session(sup.parse_session(dict(AUTHED)))
+    server, call = _relay(s)
+    try:
+        assert call("GET", "/")[0] == 502
+    finally:
+        server.shutdown()
+
+
+def test_relay_refuses_without_a_key_and_non_get_and_traversal(s, monkeypatch):
+    up = _Upstream(monkeypatch)
+    server, call = _relay(s)
+    try:
+        assert call("GET", "/")[0] == 404  # no session
+        s.put_session(sup.parse_session(dict(GOOD)))
+        assert call("GET", "/")[0] == 404  # session without a key
+        s.put_session(sup.parse_session(dict(AUTHED)))
+        for m in ("POST", "PUT", "DELETE"):
+            assert call(m, "/state")[0] == 404
+        assert call("GET", "/%2e%2e/api/settings")[0] == 404
+        assert up.requests == []
+        s.delete_session()
+        assert call("GET", "/")[0] == 404
+    finally:
+        server.shutdown()

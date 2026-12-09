@@ -248,10 +248,15 @@ class Controller:
                     f"plugin {settings.API_VERSION}): reinstall or update the Browser Streamer app"
                 )
             snap = await asyncio.to_thread(api.status)
-            if snap.get("session") != {k: cfg[k] for k in _SESSION_FIELDS}:
+            want_session = {k: cfg[k] for k in _SESSION_FIELDS}
+            want_session["page_auth"] = bool(cfg["page_auth_secret"])
+            if snap.get("session") != want_session:
+                # Any failed read raises SetupError before the put: nothing starts (fail closed).
                 key = await asyncio.to_thread(self.fetch_key, cfg["stream_key_secret"])
                 body = {k: cfg[k] for k in _SESSION_FIELDS}
                 body["stream_key"] = key
+                if cfg["page_auth_secret"]:
+                    body["page_auth_key"] = await asyncio.to_thread(self.fetch_key, cfg["page_auth_secret"])
                 await asyncio.to_thread(api.put_session, body)
             self.setup_error = None
         except SetupError as exc:

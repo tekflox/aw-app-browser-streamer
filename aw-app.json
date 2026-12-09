@@ -45,6 +45,11 @@
         "default": "",
         "description": "The web page to broadcast (http or https)."
       },
+      "page_auth_secret": {
+        "type": "string",
+        "default": "",
+        "description": "NAME of a Secrets entry holding an API key for page_url. When set, the key is sent as X-Api-Key by a loopback relay inside the container, so the browser never holds it. Needs an https page_url and page_guard heartbeat. Leave empty for a page that needs no key."
+      },
       "ingest_url": {
         "type": "string",
         "default": "rtmps://a.rtmps.youtube.com:443/live2",

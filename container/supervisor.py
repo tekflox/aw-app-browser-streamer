@@ -24,6 +24,7 @@ Stdlib only: the image ships python3 and nothing else.
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import math
 import os
@@ -39,7 +40,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-API_VERSION = 3  # v3: session carries page_guard (guarded shell page)
+API_VERSION = 4  # v4: optional session page_auth_key (loopback relay adds X-Api-Key)
 
 DISPLAY = os.environ.get("DISPLAY", ":99")
 PORT = int(os.environ.get("STREAMER_PORT", "8080"))
@@ -48,6 +49,18 @@ CDP_PORT = 9222
 # port from the control API, serving the page Chromium actually opens.
 SHELL_PORT = int(os.environ.get("STREAMER_SHELL_PORT", "8081"))
 SHELL_URL = f"http://127.0.0.1:{SHELL_PORT}/"
+# Auth relay (session carries page_auth_key): a third loopback-only listener.
+# Chromium and the shell only ever see this URL; the key stays in this process.
+RELAY_PORT = int(os.environ.get("STREAMER_RELAY_PORT", "8082"))
+RELAY_URL = f"http://127.0.0.1:{RELAY_PORT}/"
+RELAY_TIMEOUT_S = 15.0
+RELAY_MAX_BYTES = 8 * 1024 * 1024
+RELAY_USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+# Upstream response headers worth passing on. Everything else (Set-Cookie,
+# Location, hop-by-hop, Content-Encoding) is dropped on purpose.
+RELAY_PASS_HEADERS = (
+    "content-type", "cache-control", "content-security-policy", "referrer-policy", "x-content-type-options",
+)
 PAGE_GUARDS = ("off", "heartbeat")
 HOST_PLACEHOLDER = "{workspace_host}"
 _HOST_RE = re.compile(r"^[A-Za-z0-9.\-]+(:[0-9]{1,5})?$")
@@ -82,6 +95,8 @@ SESSION_FIELDS = (
     "audio_volume",
     "page_guard",
 )
+# Optional, write-only like stream_key: never echoed, never logged.
+OPTIONAL_SECRET_FIELDS = ("page_auth_key",)
 
 
 # --------------------------------------------------------------------------
@@ -155,8 +170,21 @@ def parse_session(body: dict) -> dict:
         raise SessionError("field resolution is not supported")
     if out["page_guard"] not in PAGE_GUARDS:
         raise SessionError("field page_guard is not supported")
-    if expand_page_url(out["page_url"]) is None:
+    expanded = expand_page_url(out["page_url"])
+    if expanded is None:
         raise SessionError("page_url uses {workspace_host} but AW_WORKSPACE_HOST is not set")
+    key = body.get("page_auth_key")
+    if key is not None and (not isinstance(key, str) or not key):
+        raise SessionError("field page_auth_key must be a non-empty string")
+    if key:
+        parts = urllib.parse.urlparse(expanded)
+        if parts.scheme != "https":
+            raise SessionError("field page_auth_key requires an https page_url")
+        if out["page_guard"] != "heartbeat":
+            raise SessionError("field page_auth_key requires page_guard heartbeat")
+        if parts.query or parts.fragment or parts.username or parts.password:
+            raise SessionError("page_url must not carry a query, fragment or credentials with page_auth_key")
+    out["page_auth_key"] = key or None
     return out
 
 
@@ -234,7 +262,7 @@ def shell_page(session: dict | None) -> tuple[str, str | None]:
     src = None
     origin = None
     if session and session.get("page_guard") == "heartbeat":
-        src = expand_page_url(session["page_url"])
+        src = RELAY_URL if session.get("page_auth_key") else expand_page_url(session["page_url"])
     if src:
         u = urllib.parse.urlparse(src)
         origin = canonical_origin(u)
@@ -524,8 +552,17 @@ class Pipeline:
             "--disable-component-update",
             "--disable-extensions",
             "--disable-sync",
-            SHELL_URL if s.get("page_guard") == "heartbeat" else (expand_page_url(s["page_url"]) or s["page_url"]),
+            Pipeline.start_url(s),
         ]
+
+    @staticmethod
+    def start_url(s: dict) -> str:
+        """What Chromium opens: the guarded shell, the auth relay, or the page."""
+        if s.get("page_guard") == "heartbeat":
+            return SHELL_URL
+        if s.get("page_auth_key"):
+            return RELAY_URL
+        return expand_page_url(s["page_url"]) or s["page_url"]
 
     @staticmethod
     def ffmpeg_argv(s: dict, w: int, h: int, audio: bool = False) -> list[str]:
@@ -649,10 +686,7 @@ class Pipeline:
 
     def navigate_session(self, s: dict) -> None:
         """Point the browser at the session's page (the shell when guarded)."""
-        if s.get("page_guard") == "heartbeat":
-            self.navigate(SHELL_URL)
-        else:
-            self.navigate(expand_page_url(s["page_url"]) or s["page_url"])
+        self.navigate(self.start_url(s))
 
     # ---- stop
 
@@ -713,7 +747,11 @@ class Supervisor:
             old = self.session
             if old == new:
                 return self.snapshot()
-            set_secrets(new["stream_key"], new["ingest_url"].rstrip("/") + "/" + new["stream_key"])
+            set_secrets(
+                new["stream_key"],
+                new["ingest_url"].rstrip("/") + "/" + new["stream_key"],
+                new.get("page_auth_key") or "",
+            )
             only_page = (
                 old is not None
                 and self.pipeline is not None
@@ -722,6 +760,7 @@ class Supervisor:
                     for k in SESSION_FIELDS
                     if k not in ("page_url", "reload_interval_s", "audio_enabled", "audio_volume")
                 )
+                and old.get("page_auth_key") == new.get("page_auth_key")
             )
             # volume/mute is applied in place with pactl; if that fails the
             # pipeline is restarted instead
@@ -771,7 +810,10 @@ class Supervisor:
                 "session": (
                     None
                     if s is None
-                    else {k: s[k] for k in SESSION_FIELDS if k != "stream_key"}
+                    else {
+                        **{k: s[k] for k in SESSION_FIELDS if k != "stream_key"},
+                        "page_auth": bool(s.get("page_auth_key")),
+                    }
                 ),
                 "reload_count": self.reload_count,
                 "last_reload_at": self.last_reload_at,
@@ -956,17 +998,108 @@ def make_shell_handler(sup: Supervisor):
     return ShellHandler
 
 
+def relay_target(page_url: str, request_path: str) -> str | None:
+    """Upstream URL for a relay request, or None when it must be refused.
+
+    The relay serves the page_url's path prefix and nothing above it: the
+    request path is appended to it, and dot segments (also percent-encoded)
+    are refused so a request can never climb out of the prefix."""
+    raw = request_path.split("#", 1)[0]
+    path, _, query = raw.partition("?")
+    if not path.startswith("/") or path.startswith("//") or "\\" in path or "\x00" in path:
+        return None
+    if any(seg in ("..", ".") for seg in urllib.parse.unquote(path).split("/")):
+        return None
+    base = urllib.parse.urlparse(page_url)
+    prefix = base.path.rstrip("/")
+    return f"{canonical_origin(base)}{prefix}{path}" + (f"?{query}" if query else "")
+
+
+def make_relay_handler(sup: Supervisor):
+    """The auth relay: GET only, adds X-Api-Key, never follows a redirect.
+
+    Everything that is not a clean 2xx from the exact upstream collapses into
+    a bare error with no body, so the framed page never loads, no heartbeat
+    flows and the shell keeps its cover up (fail closed)."""
+
+    class RelayHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"
+
+        def log_message(self, fmt, *args):  # request lines carry paths: never log
+            return
+
+        def _bare(self, code: int) -> None:
+            self.send_response(code)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self):  # noqa: N802
+            with sup.lock:
+                session = sup.session
+            key = session.get("page_auth_key") if session else None
+            page = expand_page_url(session["page_url"]) if session else None
+            if not key or not page:
+                return self._bare(404)
+            target = relay_target(page, self.path)
+            if target is None:
+                return self._bare(404)
+            u = urllib.parse.urlparse(target)
+            conn = None
+            try:
+                # http.client never follows redirects, so the key cannot be
+                # re-sent to another host.
+                conn = http.client.HTTPSConnection(u.hostname, u.port or 443, timeout=RELAY_TIMEOUT_S)
+                conn.request(
+                    "GET",
+                    u.path + (f"?{u.query}" if u.query else ""),
+                    headers={
+                        "X-Api-Key": key,
+                        "User-Agent": RELAY_USER_AGENT,
+                        "Accept": self.headers.get("Accept", "*/*"),
+                        "Accept-Encoding": "identity",
+                    },
+                )
+                resp = conn.getresponse()
+                if not 200 <= resp.status < 300:
+                    return self._bare(502)
+                data = resp.read(RELAY_MAX_BYTES + 1)
+                if len(data) > RELAY_MAX_BYTES:
+                    return self._bare(502)
+                headers = [(h, resp.getheader(h)) for h in RELAY_PASS_HEADERS if resp.getheader(h)]
+            except (OSError, http.client.HTTPException, ValueError):
+                return self._bare(502)
+            finally:
+                if conn is not None:
+                    conn.close()
+            self.send_response(200)
+            for name, value in headers:
+                self.send_header(name, value)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_POST(self):  # noqa: N802
+            self._bare(404)
+
+        do_PUT = do_DELETE = do_PATCH = do_HEAD = do_POST
+
+    return RelayHandler
+
+
 def main() -> None:
     sup = Supervisor()
     threading.Thread(target=sup.run, daemon=True).start()
     server = ThreadingHTTPServer(("0.0.0.0", PORT), make_handler(sup))
     shell_server = ThreadingHTTPServer(("127.0.0.1", SHELL_PORT), make_shell_handler(sup))
     threading.Thread(target=shell_server.serve_forever, daemon=True).start()
+    relay_server = ThreadingHTTPServer(("127.0.0.1", RELAY_PORT), make_relay_handler(sup))
+    threading.Thread(target=relay_server.serve_forever, daemon=True).start()
 
     def _term(*_):
         sup.shutdown()
         threading.Thread(target=server.shutdown, daemon=True).start()
         threading.Thread(target=shell_server.shutdown, daemon=True).start()
+        threading.Thread(target=relay_server.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, _term)
     signal.signal(signal.SIGINT, _term)

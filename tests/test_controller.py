@@ -35,7 +35,7 @@ class FakeApi:
         self.snap = {"state": "idle", "session": None, "attempt": 0}
         self.puts = []
         self.deleted = 0
-        self.health = {"ok": True, "api_version": 3}
+        self.health = {"ok": True, "api_version": 4}
         self.down = False
 
     def healthz(self):
@@ -50,7 +50,7 @@ class FakeApi:
 
     def put_session(self, body):
         self.puts.append(body)
-        self.snap = {"state": "sending", "session": {k: v for k, v in body.items() if k != "stream_key"}, "attempt": 0}
+        self.snap = {"state": "sending", "session": {**{k: v for k, v in body.items() if k not in ("stream_key", "page_auth_key")}, "page_auth": "page_auth_key" in body}, "attempt": 0}
 
     def delete_session(self):
         self.deleted += 1
@@ -315,3 +315,65 @@ def test_audio_settings_reach_the_session_and_a_change_reputs(env):
     run(c.reconcile())
     assert len(api.puts) == 2
     assert api.puts[1]["audio_volume"] == 40 and api.puts[1]["audio_enabled"] is False
+
+
+# ---- page_auth_secret
+
+AUTH_CFG = {"page_url": "https://api.example.com/api/apps/office/broadcast/", "page_guard": "heartbeat",
+            "page_auth_secret": "office_key"}
+PAGE_KEY = "page-secret-key-789"
+
+
+def _auth_env(tmp_path, fetch):
+    containers, api, config = FakeContainers(), FakeApi(), {**CFG, **AUTH_CFG}
+    c = ctl.Controller(data_dir=str(tmp_path), get_config=lambda: config, containers=containers,
+                       fetch_key=fetch, api_factory=lambda url: api)
+    return c, api, config
+
+
+def test_page_auth_secret_is_read_and_put_but_never_reported(tmp_path):
+    names = []
+
+    def fetch(name):
+        names.append(name)
+        return PAGE_KEY if name == "office_key" else KEY
+
+    c, api, _ = _auth_env(tmp_path, fetch)
+    run(c.start())
+    run(c.reconcile())
+    assert names == ["youtube_stream_key", "office_key"]
+    assert api.puts[0]["page_auth_key"] == PAGE_KEY and api.puts[0]["stream_key"] == KEY
+    st = run(c.status())
+    assert st["state"] == "sending" and PAGE_KEY not in json.dumps(st) and KEY not in json.dumps(st)
+    run(c.reconcile())  # in sync: no second read or put
+    assert len(api.puts) == 1 and len(names) == 2
+
+
+def test_page_auth_not_set_sends_no_key_field(env):
+    c, _, api, *_ = env
+    run(c.start())
+    run(c.reconcile())
+    assert "page_auth_key" not in api.puts[0]
+
+
+def test_page_auth_secret_read_failure_starts_nothing(tmp_path):
+    def fetch(name):
+        if name == "office_key":
+            raise SetupError("secret 'office_key' does not exist: add it in Apps, Secrets")
+        return KEY
+
+    c, api, _ = _auth_env(tmp_path, fetch)
+    run(c.start())
+    run(c.reconcile())
+    assert api.puts == []
+    st = run(c.status())
+    assert st["state"] == "setup_error" and "office_key" in st["last_error"]
+
+
+def test_page_auth_secret_added_later_reputs_session(env):
+    c, _, api, config, _ = env
+    run(c.start())
+    run(c.reconcile())
+    config.update(AUTH_CFG)
+    run(c.reconcile())
+    assert len(api.puts) == 2 and api.puts[-1]["page_auth_key"] == KEY

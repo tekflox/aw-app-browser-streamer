@@ -623,7 +623,7 @@ def test_unresolvable_workspace_host_is_a_setup_error(monkeypatch):
 
 PAGE_KEY = "page-key-XYZ789"
 AUTHED = {**GOOD, "page_guard": "heartbeat", "page_url": "https://api.example.com/api/apps/office/broadcast/",
-          "page_auth_key": PAGE_KEY}
+          "page_auth_key": PAGE_KEY, "page_auth_secret": "office_key"}
 
 
 def test_parse_session_page_auth_key_rules():
@@ -652,7 +652,7 @@ def test_authed_session_frames_and_opens_the_relay_not_the_remote_page():
 def test_key_is_write_only_and_redacted(s):
     s.put_session(sup.parse_session(dict(AUTHED)))
     snap = s.snapshot()
-    assert snap["session"]["page_auth"] is True
+    assert snap["session"]["page_auth_secret"] == "office_key"
     assert PAGE_KEY not in json.dumps(snap) and "page_auth_key" not in snap["session"]
     assert sup.redact(f"boom {PAGE_KEY}") == "boom ***"
 
@@ -669,6 +669,11 @@ def test_relay_target_stays_inside_the_prefix():
     page = "https://api.example.com/api/apps/office/broadcast/"
     t = sup.relay_target
     assert t(page, "/") == "https://api.example.com/api/apps/office/broadcast/"
+    # a page URL that is a file: root = the exact URL, resources = its directory
+    f = "https://example.com/view/live.html"
+    assert t(f, "/") == "https://example.com/view/live.html"
+    assert t(f, "/state") == "https://example.com/view/state"
+    assert t("https://example.com", "/") == "https://example.com/"
     assert t(page, "/state?x=1") == "https://api.example.com/api/apps/office/broadcast/state?x=1"
     assert t("https://h.example/", "/a.js") == "https://h.example/a.js"
     for bad in ("/../x", "/%2e%2e/x", "/a/%2E%2E/b", "//evil.com/", "x", "/a\\b", "/./"):

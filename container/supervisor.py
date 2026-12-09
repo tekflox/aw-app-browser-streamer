@@ -97,6 +97,7 @@ SESSION_FIELDS = (
 )
 # Optional, write-only like stream_key: never echoed, never logged.
 OPTIONAL_SECRET_FIELDS = ("page_auth_key",)
+# Optional, not secret: the NAME of the Secrets entry the key came from (echoed in /status).
 
 
 # --------------------------------------------------------------------------
@@ -185,6 +186,10 @@ def parse_session(body: dict) -> dict:
         if parts.query or parts.fragment or parts.username or parts.password:
             raise SessionError("page_url must not carry a query, fragment or credentials with page_auth_key")
     out["page_auth_key"] = key or None
+    name = body.get("page_auth_secret")
+    if name is not None and not isinstance(name, str):
+        raise SessionError("field page_auth_secret must be a string")
+    out["page_auth_secret"] = (name or "") if key else ""
     return out
 
 
@@ -761,6 +766,7 @@ class Supervisor:
                     if k not in ("page_url", "reload_interval_s", "audio_enabled", "audio_volume")
                 )
                 and old.get("page_auth_key") == new.get("page_auth_key")
+                and old.get("page_auth_secret") == new.get("page_auth_secret")
             )
             # volume/mute is applied in place with pactl; if that fails the
             # pipeline is restarted instead
@@ -812,7 +818,7 @@ class Supervisor:
                     if s is None
                     else {
                         **{k: s[k] for k in SESSION_FIELDS if k != "stream_key"},
-                        "page_auth": bool(s.get("page_auth_key")),
+                        "page_auth_secret": s.get("page_auth_secret") or "",
                     }
                 ),
                 "reload_count": self.reload_count,
@@ -1001,9 +1007,10 @@ def make_shell_handler(sup: Supervisor):
 def relay_target(page_url: str, request_path: str) -> str | None:
     """Upstream URL for a relay request, or None when it must be refused.
 
-    The relay serves the page_url's path prefix and nothing above it: the
-    request path is appended to it, and dot segments (also percent-encoded)
-    are refused so a request can never climb out of the prefix."""
+    The root request maps to the exact configured URL. Every other path is
+    resolved against the configured URL's directory, as a browser would
+    resolve a relative URL, and dot segments (also percent-encoded) are
+    refused so a request can never climb out of that directory."""
     raw = request_path.split("#", 1)[0]
     path, _, query = raw.partition("?")
     if not path.startswith("/") or path.startswith("//") or "\\" in path or "\x00" in path:
@@ -1011,8 +1018,9 @@ def relay_target(page_url: str, request_path: str) -> str | None:
     if any(seg in ("..", ".") for seg in urllib.parse.unquote(path).split("/")):
         return None
     base = urllib.parse.urlparse(page_url)
-    prefix = base.path.rstrip("/")
-    return f"{canonical_origin(base)}{prefix}{path}" + (f"?{query}" if query else "")
+    page_path = base.path or "/"
+    upstream = page_path if path == "/" else page_path.rsplit("/", 1)[0] + path
+    return f"{canonical_origin(base)}{upstream}" + (f"?{query}" if query else "")
 
 
 def make_relay_handler(sup: Supervisor):

@@ -50,7 +50,7 @@ class FakeApi:
 
     def put_session(self, body):
         self.puts.append(body)
-        self.snap = {"state": "sending", "session": {**{k: v for k, v in body.items() if k not in ("stream_key", "page_auth_key")}, "page_auth": "page_auth_key" in body}, "attempt": 0}
+        self.snap = {"state": "sending", "session": {**{k: v for k, v in body.items() if k not in ("stream_key", "page_auth_key", "page_auth_secret")}, "page_auth_secret": body.get("page_auth_secret", "")}, "attempt": 0}
 
     def delete_session(self):
         self.deleted += 1
@@ -377,3 +377,34 @@ def test_page_auth_secret_added_later_reputs_session(env):
     config.update(AUTH_CFG)
     run(c.reconcile())
     assert len(api.puts) == 2 and api.puts[-1]["page_auth_key"] == KEY
+
+
+def test_renaming_the_page_auth_secret_refetches_and_reputs(tmp_path):
+    keys = {"office_key": "old-page-key", "new_office_key": "new-page-key"}
+    c, api, config = _auth_env(tmp_path, lambda n: keys.get(n, KEY))
+    run(c.start())
+    run(c.reconcile())
+    config["page_auth_secret"] = "new_office_key"
+    run(c.reconcile())
+    assert len(api.puts) == 2 and api.puts[-1]["page_auth_key"] == "new-page-key"
+
+
+def test_credential_lookup_failure_stops_the_live_session_and_recovers(tmp_path):
+    available = {"office_key"}
+
+    def fetch(name):
+        if name in ("office_key", "missing_key") and name not in available:
+            raise SetupError(f"secret '{name}' does not exist")
+        return KEY
+
+    c, api, config = _auth_env(tmp_path, fetch)
+    run(c.start())
+    run(c.reconcile())
+    assert api.snap["state"] == "sending"
+    config.update(page_url="https://api.example.com/other/", page_auth_secret="missing_key")
+    run(c.reconcile())
+    assert api.deleted == 1 and api.snap["session"] is None
+    assert run(c.status())["state"] == "setup_error" and c.desired() == "running"
+    available.add("missing_key")  # the secret appears: reconcile recovers by itself
+    run(c.reconcile())
+    assert api.snap["state"] == "sending" and api.puts[-1]["page_auth_key"] == KEY

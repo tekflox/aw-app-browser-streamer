@@ -249,14 +249,20 @@ class Controller:
                 )
             snap = await asyncio.to_thread(api.status)
             want_session = {k: cfg[k] for k in _SESSION_FIELDS}
-            want_session["page_auth"] = bool(cfg["page_auth_secret"])
+            want_session["page_auth_secret"] = cfg["page_auth_secret"]  # the NAME, so a rename is a change
             if snap.get("session") != want_session:
-                # Any failed read raises SetupError before the put: nothing starts (fail closed).
-                key = await asyncio.to_thread(self.fetch_key, cfg["stream_key_secret"])
                 body = {k: cfg[k] for k in _SESSION_FIELDS}
-                body["stream_key"] = key
-                if cfg["page_auth_secret"]:
-                    body["page_auth_key"] = await asyncio.to_thread(self.fetch_key, cfg["page_auth_secret"])
+                try:
+                    body["stream_key"] = await asyncio.to_thread(self.fetch_key, cfg["stream_key_secret"])
+                    if cfg["page_auth_secret"]:
+                        body["page_auth_secret"] = cfg["page_auth_secret"]
+                        body["page_auth_key"] = await asyncio.to_thread(self.fetch_key, cfg["page_auth_secret"])
+                except SetupError:
+                    # Fail closed: a live session built from the old settings must not keep
+                    # broadcasting. Desired stays running, so reconcile recovers by itself.
+                    if snap.get("session") is not None:
+                        await asyncio.to_thread(api.delete_session)
+                    raise
                 await asyncio.to_thread(api.put_session, body)
             self.setup_error = None
         except SetupError as exc:

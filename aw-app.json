@@ -97,6 +97,12 @@
         "maximum": 200,
         "description": "Audio level in percent (0 mutes, 100 is unchanged, up to 200). Applied live, the stream is not restarted."
       },
+      "page_guard": {
+        "type": "string",
+        "enum": ["off", "heartbeat"],
+        "default": "off",
+        "description": "off shows page_url directly. heartbeat opens a neutral holding page and shows page_url in a covered frame that is revealed only while the page sends origin-checked heartbeats, so a browser error page can never reach the stream. page_url may contain {workspace_host}."
+      },
       "stream_autostart": {
         "type": "boolean",
         "default": false,

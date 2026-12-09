@@ -35,7 +35,7 @@ class FakeApi:
         self.snap = {"state": "idle", "session": None, "attempt": 0}
         self.puts = []
         self.deleted = 0
-        self.health = {"ok": True, "api_version": 2}
+        self.health = {"ok": True, "api_version": 3}
         self.down = False
 
     def healthz(self):

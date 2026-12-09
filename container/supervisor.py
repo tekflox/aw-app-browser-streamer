@@ -27,6 +27,7 @@ import base64
 import json
 import math
 import os
+import re
 import shutil
 import signal
 import socket
@@ -38,11 +39,18 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-API_VERSION = 2  # v2: session carries audio_enabled + audio_volume
+API_VERSION = 3  # v3: session carries page_guard (guarded shell page)
 
 DISPLAY = os.environ.get("DISPLAY", ":99")
 PORT = int(os.environ.get("STREAMER_PORT", "8080"))
 CDP_PORT = 9222
+# Guarded shell (page_guard=heartbeat): a loopback-only listener, a different
+# port from the control API, serving the page Chromium actually opens.
+SHELL_PORT = int(os.environ.get("STREAMER_SHELL_PORT", "8081"))
+SHELL_URL = f"http://127.0.0.1:{SHELL_PORT}/"
+PAGE_GUARDS = ("off", "heartbeat")
+HOST_PLACEHOLDER = "{workspace_host}"
+_HOST_RE = re.compile(r"^[A-Za-z0-9.\-]+(:[0-9]{1,5})?$")
 PROFILE_DIR = "/tmp/streamer-profile"
 # Audio: a PulseAudio daemon with one null sink, reachable only through a unix
 # socket in a private dir (no TCP module is ever loaded, so no port opens).
@@ -72,6 +80,7 @@ SESSION_FIELDS = (
     "bitrate_kbps",
     "audio_enabled",
     "audio_volume",
+    "page_guard",
 )
 
 
@@ -144,7 +153,82 @@ def parse_session(body: dict) -> dict:
         raise SessionError("field audio_volume must be an integer in 0..200")
     if out["resolution"] not in RESOLUTIONS:
         raise SessionError("field resolution is not supported")
+    if out["page_guard"] not in PAGE_GUARDS:
+        raise SessionError("field page_guard is not supported")
     return out
+
+
+def expand_page_url(url: str) -> str | None:
+    """page_url with ``{workspace_host}`` replaced from AW_WORKSPACE_HOST.
+
+    None when the placeholder is present but the env var is unset or not a
+    plain host name: the caller keeps the cover down instead of crashing."""
+    if HOST_PLACEHOLDER not in url:
+        return url
+    host = os.environ.get("AW_WORKSPACE_HOST", "").strip()
+    if not _HOST_RE.match(host):
+        return None
+    return url.replace(HOST_PLACEHOLDER, host)
+
+
+COVER_TEXT = "The broadcast will resume shortly"
+
+_SHELL_HTML = """<!doctype html>
+<html><head><meta charset="utf-8"><title>Broadcast</title>
+<style>
+html,body{margin:0;height:100%;background:#0b0d12;overflow:hidden}
+iframe{position:fixed;inset:0;width:100%;height:100%;border:0}
+#cover{position:fixed;inset:0;z-index:2;background:#0b0d12;color:#cfd6e4;display:flex;
+align-items:center;justify-content:center;font:600 32px system-ui,sans-serif}
+#cover.off{display:none}
+</style></head><body>
+<div id="cover">__COVER__</div>
+<script>
+var SRC=__SRC__,ORIGIN=__ORIGIN__,f=null,last=0,built=0,cover=document.getElementById("cover");
+function build(){
+  if(f){f.remove();f=null}
+  if(!SRC)return;
+  f=document.createElement("iframe");
+  f.referrerPolicy="no-referrer";
+  f.setAttribute("sandbox","allow-scripts allow-same-origin");
+  f.setAttribute("allow","autoplay");
+  f.src=SRC;
+  document.body.insertBefore(f,cover);
+  built=Date.now();
+}
+addEventListener("message",function(e){
+  if(f&&e.source===f.contentWindow&&e.origin===ORIGIN&&e.data&&e.data.aw==="heartbeat")last=Date.now();
+});
+setInterval(function(){
+  var ok=Date.now()-last<10000;
+  cover.className=ok?"off":"";
+  if(!ok&&Date.now()-built>15000)build();
+},500);
+build();
+</script></body></html>
+"""
+
+
+def _js_str(value: str | None) -> str:
+    # JSON string, safe inside an inline <script>.
+    return json.dumps(value).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+
+
+def shell_page(session: dict | None) -> tuple[str, str | None]:
+    """(html, framed origin or None) for the current session."""
+    src = None
+    origin = None
+    if session and session.get("page_guard") == "heartbeat":
+        src = expand_page_url(session["page_url"])
+    if src:
+        u = urllib.parse.urlparse(src)
+        origin = f"{u.scheme}://{u.netloc}"
+    html = (
+        _SHELL_HTML.replace("__COVER__", COVER_TEXT)
+        .replace("__SRC__", _js_str(src))
+        .replace("__ORIGIN__", _js_str(origin))
+    )
+    return html, origin
 
 
 # --------------------------------------------------------------------------
@@ -425,7 +509,7 @@ class Pipeline:
             "--disable-component-update",
             "--disable-extensions",
             "--disable-sync",
-            s["page_url"],
+            SHELL_URL if s.get("page_guard") == "heartbeat" else (expand_page_url(s["page_url"]) or s["page_url"]),
         ]
 
     @staticmethod
@@ -548,6 +632,13 @@ class Pipeline:
     def navigate(self, url: str) -> None:
         cdp_call(cdp_page_ws(), "Page.navigate", {"url": url})
 
+    def navigate_session(self, s: dict) -> None:
+        """Point the browser at the session's page (the shell when guarded)."""
+        if s.get("page_guard") == "heartbeat":
+            self.navigate(SHELL_URL)
+        else:
+            self.navigate(expand_page_url(s["page_url"]) or s["page_url"])
+
     # ---- stop
 
     def stop(self) -> None:
@@ -626,7 +717,7 @@ class Supervisor:
                 # Applied over CDP; ffmpeg and its RTMP connection are untouched.
                 try:
                     if old["page_url"] != new["page_url"]:
-                        self.pipeline.navigate(new["page_url"])
+                        self.pipeline.navigate_session(new)
                 except Exception as exc:  # noqa: BLE001
                     self._record_error(f"page update failed: {type(exc).__name__}")
                 self._arm_reload()
@@ -808,14 +899,59 @@ def make_handler(sup: Supervisor):
     return Handler
 
 
+def make_shell_handler(sup: Supervisor):
+    """The guarded shell: GET / only, everything else a bare 404."""
+
+    class ShellHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def _bare(self, code: int) -> None:
+            self.send_response(code)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self):  # noqa: N802
+            if self.path.split("?", 1)[0] != "/":
+                return self._bare(404)
+            with sup.lock:
+                session = sup.session
+            html, origin = shell_page(session)
+            data = html.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            frame_src = origin or "'none'"
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                f"frame-src {frame_src}",
+            )
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_POST(self):  # noqa: N802
+            self._bare(404)
+
+        do_PUT = do_DELETE = do_PATCH = do_HEAD = do_POST
+
+    return ShellHandler
+
+
 def main() -> None:
     sup = Supervisor()
     threading.Thread(target=sup.run, daemon=True).start()
     server = ThreadingHTTPServer(("0.0.0.0", PORT), make_handler(sup))
+    shell_server = ThreadingHTTPServer(("127.0.0.1", SHELL_PORT), make_shell_handler(sup))
+    threading.Thread(target=shell_server.serve_forever, daemon=True).start()
 
     def _term(*_):
         sup.shutdown()
         threading.Thread(target=server.shutdown, daemon=True).start()
+        threading.Thread(target=shell_server.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, _term)
     signal.signal(signal.SIGINT, _term)

@@ -6,7 +6,8 @@ from urllib.parse import urlparse
 DEFAULT_INGEST_URL = "rtmps://a.rtmps.youtube.com:443/live2"
 DEFAULT_KEY_SECRET = "youtube_stream_key"
 RESOLUTIONS = ("1280x720", "1920x1080")
-API_VERSION = 2  # the container control API this plugin speaks
+PAGE_GUARDS = ("off", "heartbeat")
+API_VERSION = 3  # the container control API this plugin speaks
 
 DEFAULTS: dict = {
     "page_url": "",
@@ -18,6 +19,7 @@ DEFAULTS: dict = {
     "bitrate_kbps": 4500,
     "audio_enabled": True,
     "audio_volume": 100,
+    "page_guard": "off",
     "stream_autostart": False,
 }
 
@@ -59,6 +61,8 @@ def validate(config: dict | None) -> dict:
     if not isinstance(cfg["audio_enabled"], bool):
         raise SetupError("audio_enabled must be true or false (Settings, Browser Streamer)")
     _int(cfg, "audio_volume", 0, 200)
+    if cfg["page_guard"] not in PAGE_GUARDS:
+        raise SetupError(f"page_guard must be one of {', '.join(PAGE_GUARDS)} (Settings, Browser Streamer)")
     return cfg
 
 

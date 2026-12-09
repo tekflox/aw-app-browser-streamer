@@ -2,7 +2,7 @@
   "manifest_version": 1,
   "id": "browser-streamer",
   "name": "Browser Streamer",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Put any web page on YouTube Live. Point it at a URL, store your stream key in Secrets, and it broadcasts the page around the clock: it reloads the page on a timer you choose, starts by itself when the workspace comes up, and recovers on its own when the browser or the connection drops. Start, stop and check it from the command line.",
   "tier": "inprocess",
   "requires_ui_refresh": true,
@@ -99,7 +99,10 @@
       },
       "page_guard": {
         "type": "string",
-        "enum": ["off", "heartbeat"],
+        "enum": [
+          "off",
+          "heartbeat"
+        ],
         "default": "off",
         "description": "off shows page_url directly. heartbeat opens a neutral holding page and shows page_url in a covered frame that is revealed only while the page sends origin-checked heartbeats, so a browser error page can never reach the stream. page_url may contain {workspace_host}."
       },

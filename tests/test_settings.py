@@ -34,6 +34,7 @@ def test_public_view_has_no_key_field():
         ({"audio_volume": 201}, "audio_volume"),
         ({"audio_volume": -1}, "audio_volume"),
         ({"audio_volume": "loud"}, "audio_volume"),
+        ({"page_guard": "on"}, "page_guard"),
         ({"audio_enabled": "yes"}, "audio_enabled"),
     ],
 )
@@ -50,3 +51,9 @@ def test_audio_defaults_and_mute_values_are_valid():
     assert settings.validate({**GOOD, "audio_volume": 0})["audio_volume"] == 0
     assert settings.validate({**GOOD, "audio_enabled": False})["audio_enabled"] is False
     assert settings.validate({**GOOD, "audio_volume": 200})["audio_volume"] == 200
+
+
+def test_page_guard_default_and_heartbeat_with_workspace_host_placeholder():
+    assert settings.validate(GOOD)["page_guard"] == "off"
+    cfg = settings.validate({"page_url": "http://{workspace_host}:9432/", "page_guard": "heartbeat"})
+    assert cfg["page_guard"] == "heartbeat"

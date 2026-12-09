@@ -38,7 +38,7 @@ HTTP_TIMEOUT_S = 8.0
 
 # The session fields the container echoes back in /status (everything but the key).
 _SESSION_FIELDS = ("page_url", "ingest_url", "reload_interval_s", "resolution", "fps", "bitrate_kbps",
-                   "audio_enabled", "audio_volume")
+                   "audio_enabled", "audio_volume", "page_guard")
 
 
 class ContainerApi:

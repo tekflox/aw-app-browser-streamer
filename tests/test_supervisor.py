@@ -22,6 +22,7 @@ GOOD = {
     "bitrate_kbps": 4500,
     "audio_enabled": True,
     "audio_volume": 100,
+    "page_guard": "off",
 }
 
 
@@ -62,6 +63,8 @@ class FakePipeline:
     def navigate(self, url):
         self.navigated.append(url)
 
+    navigate_session = sup.Pipeline.navigate_session
+
     def set_audio(self, session):
         self.audio_calls.append((session["audio_enabled"], session["audio_volume"]))
         return FakePipeline.audio_ok
@@ -96,6 +99,7 @@ def test_parse_session_ok_and_errors_never_echo_values():
         ({**GOOD, "resolution": "10x10"}, "resolution"),
         ({**GOOD, "audio_volume": 201}, "audio_volume"),
         ({**GOOD, "audio_volume": -1}, "audio_volume"),
+        ({**GOOD, "page_guard": "on"}, "page_guard"),
         ({**GOOD, "audio_volume": True}, "audio_volume"),
         ({**GOOD, "audio_enabled": "yes"}, "audio_enabled"),
         ({k: v for k, v in GOOD.items() if k != "audio_volume"}, "missing field audio_volume"),
@@ -518,3 +522,97 @@ def test_x_ready_accepts_filesystem_or_abstract_socket(monkeypatch):
 
     monkeypatch.setattr(sup.socket, "socket", Dead)
     assert not sup.Pipeline.x_ready()
+
+
+# ---- guarded shell (page_guard=heartbeat)
+
+GUARDED = {**GOOD, "page_guard": "heartbeat", "page_url": "http://{workspace_host}:9432/"}
+
+
+def test_expand_page_url(monkeypatch):
+    monkeypatch.setenv("AW_WORKSPACE_HOST", "aw-remote-host-workspace")
+    assert sup.expand_page_url("http://{workspace_host}:9432/") == "http://aw-remote-host-workspace:9432/"
+    assert sup.expand_page_url("https://example.com/") == "https://example.com/"
+    for bad in ("", "a/b", "evil.com\"><script>", "h ost"):
+        monkeypatch.setenv("AW_WORKSPACE_HOST", bad)
+        assert sup.expand_page_url("http://{workspace_host}:9432/") is None
+    monkeypatch.delenv("AW_WORKSPACE_HOST")
+    assert sup.expand_page_url("http://{workspace_host}/") is None
+
+
+def test_chromium_opens_shell_only_when_guarded():
+    assert sup.Pipeline.chromium_argv(GUARDED, 1280, 720)[-1] == sup.SHELL_URL
+    assert sup.Pipeline.chromium_argv(GOOD, 1280, 720)[-1] == GOOD["page_url"]
+
+
+def test_shell_page_framed_origin_and_unset_host(monkeypatch):
+    monkeypatch.setenv("AW_WORKSPACE_HOST", "ws-host")
+    html, origin = sup.shell_page(GUARDED)
+    assert origin == "http://ws-host:9432" and '"http://ws-host:9432/"' in html
+    assert sup.COVER_TEXT in html and "ws-host" in html and KEY not in html
+    monkeypatch.delenv("AW_WORKSPACE_HOST")
+    html, origin = sup.shell_page(GUARDED)
+    assert origin is None and "var SRC=null" in html and "ws-host" not in html
+    html, origin = sup.shell_page(None)
+    assert origin is None and "var SRC=null" in html
+    html, origin = sup.shell_page(GOOD)  # guard off: never frames anything
+    assert origin is None
+
+
+def test_shell_page_script_injection_is_escaped(monkeypatch):
+    s = {**GUARDED, "page_url": "http://h.example/</script><script>alert(1)</script>"}
+    html, _ = sup.shell_page(s)
+    assert "</script><script>alert" not in html
+
+
+def test_shell_listener_serves_root_only(s, monkeypatch):
+    monkeypatch.setenv("AW_WORKSPACE_HOST", "ws-host")
+    s.put_session(dict(GUARDED))
+    server = sup.ThreadingHTTPServer(("127.0.0.1", 0), sup.make_shell_handler(s))
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def call(method, path):
+        req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status, r.read().decode(), dict(r.headers)
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode(), dict(e.headers)
+
+    try:
+        code, body, headers = call("GET", "/")
+        assert code == 200 and "http://ws-host:9432/" in body and KEY not in body
+        assert "frame-src http://ws-host:9432" in headers["Content-Security-Policy"]
+        assert headers["Cache-Control"] == "no-store"
+        assert call("GET", "/healthz")[0] == 404 and call("GET", "/status")[0] == 404
+        for m in ("POST", "PUT", "DELETE"):
+            assert call(m, "/")[0] == 404
+        s.delete_session()
+        assert "http://ws-host" not in call("GET", "/")[1]
+    finally:
+        server.shutdown()
+
+
+def test_shell_origin_is_canonical_like_the_browser(monkeypatch):
+    for url, want in (
+        ("https://Example.com:443/x", "https://example.com"),
+        ("http://EXAMPLE.com:80/", "http://example.com"),
+        ("http://Host:9432/", "http://host:9432"),
+        ("http://[::1]:8080/", "http://[::1]:8080"),
+    ):
+        _, origin = sup.shell_page({**GUARDED, "page_url": url})
+        assert origin == want, url
+
+
+def test_shell_covers_again_when_the_frame_loads_a_new_document():
+    html, _ = sup.shell_page({**GUARDED, "page_url": "http://h.example/"})
+    assert 'addEventListener("load",function(){last=0;cover.className=""})' in html
+
+
+def test_unresolvable_workspace_host_is_a_setup_error(monkeypatch):
+    monkeypatch.delenv("AW_WORKSPACE_HOST", raising=False)
+    with pytest.raises(sup.SessionError, match="AW_WORKSPACE_HOST"):
+        sup.parse_session({**GUARDED})
+    monkeypatch.setenv("AW_WORKSPACE_HOST", "ws-host")
+    assert sup.parse_session({**GUARDED})["page_guard"] == "heartbeat"

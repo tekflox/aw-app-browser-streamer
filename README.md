@@ -24,6 +24,7 @@ aw-workspace-cli browser-streamer stop
 | Setting | Default | Meaning |
 |---|---|---|
 | `page_url` | (empty) | page to broadcast, http(s) |
+| `page_auth_secret` | (empty) | NAME of a Secrets entry holding an API key for `page_url`. A loopback relay inside the container sends it as `X-Api-Key` (GET only, no redirects), so Chromium never holds it. Needs an https `page_url` without query, and `page_guard=heartbeat`. If the secret cannot be read nothing starts (`setup_error`); if the remote refuses the key the cover stays up |
 | `ingest_url` | `rtmps://a.rtmps.youtube.com:443/live2` | the stream key is appended to it |
 | `stream_key_secret` | `youtube_stream_key` | NAME of the Secrets entry |
 | `reload_interval_s` | `0` | reload the page every N s; `0` = never. Does not interrupt the stream |

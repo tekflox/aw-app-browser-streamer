@@ -7,10 +7,11 @@ DEFAULT_INGEST_URL = "rtmps://a.rtmps.youtube.com:443/live2"
 DEFAULT_KEY_SECRET = "youtube_stream_key"
 RESOLUTIONS = ("1280x720", "1920x1080")
 PAGE_GUARDS = ("off", "heartbeat")
-API_VERSION = 3  # the container control API this plugin speaks
+API_VERSION = 4  # the container control API this plugin speaks
 
 DEFAULTS: dict = {
     "page_url": "",
+    "page_auth_secret": "",
     "ingest_url": DEFAULT_INGEST_URL,
     "stream_key_secret": DEFAULT_KEY_SECRET,
     "reload_interval_s": 0,
@@ -49,6 +50,14 @@ def validate(config: dict | None) -> dict:
     page = str(cfg["page_url"])
     if urlparse(page).scheme not in ("http", "https") or not urlparse(page).netloc:
         raise SetupError("page_url is missing or not an http(s) URL: set it in Settings, Browser Streamer")
+    if str(cfg["page_auth_secret"]).strip():
+        parts = urlparse(page)
+        if parts.scheme != "https":
+            raise SetupError("page_auth_secret needs an https page_url (Settings, Browser Streamer)")
+        if parts.query or parts.fragment or parts.username or parts.password:
+            raise SetupError("page_url must not carry a query, fragment or credentials when page_auth_secret is set")
+        if cfg["page_guard"] != "heartbeat":
+            raise SetupError("page_auth_secret needs page_guard heartbeat, so a failed page load never reaches the stream")
     if urlparse(str(cfg["ingest_url"])).scheme not in ("rtmp", "rtmps"):
         raise SetupError("ingest_url must start with rtmp:// or rtmps:// (Settings, Browser Streamer)")
     if not str(cfg["stream_key_secret"]).strip():

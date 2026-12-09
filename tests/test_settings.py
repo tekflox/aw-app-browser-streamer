@@ -57,3 +57,20 @@ def test_page_guard_default_and_heartbeat_with_workspace_host_placeholder():
     assert settings.validate(GOOD)["page_guard"] == "off"
     cfg = settings.validate({"page_url": "http://{workspace_host}:9432/", "page_guard": "heartbeat"})
     assert cfg["page_guard"] == "heartbeat"
+
+
+@pytest.mark.parametrize("patch", [
+    {"page_url": "http://example.com/"},
+    {"page_guard": "off"},
+    {"page_url": "https://example.com/?k=1"},
+    {"page_url": "https://user:pw@example.com/"},
+])
+def test_page_auth_secret_requires_https_heartbeat_and_clean_url(patch):
+    base = {"page_url": "https://example.com/b/", "page_guard": "heartbeat", "page_auth_secret": "k"}
+    assert settings.validate(base)["page_auth_secret"] == "k"
+    with pytest.raises(settings.SetupError):
+        settings.validate({**base, **patch})
+
+
+def test_page_auth_secret_empty_by_default_and_no_constraint():
+    assert settings.validate({"page_url": "http://example.com/"})["page_auth_secret"] == ""

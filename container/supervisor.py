@@ -155,6 +155,8 @@ def parse_session(body: dict) -> dict:
         raise SessionError("field resolution is not supported")
     if out["page_guard"] not in PAGE_GUARDS:
         raise SessionError("field page_guard is not supported")
+    if expand_page_url(out["page_url"]) is None:
+        raise SessionError("page_url uses {workspace_host} but AW_WORKSPACE_HOST is not set")
     return out
 
 
@@ -192,6 +194,7 @@ function build(){
   f.referrerPolicy="no-referrer";
   f.setAttribute("sandbox","allow-scripts allow-same-origin");
   f.setAttribute("allow","autoplay");
+  f.addEventListener("load",function(){last=0;cover.className=""});
   f.src=SRC;
   document.body.insertBefore(f,cover);
   built=Date.now();
@@ -214,6 +217,18 @@ def _js_str(value: str | None) -> str:
     return json.dumps(value).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
 
 
+def canonical_origin(u: urllib.parse.ParseResult) -> str:
+    """Origin as a browser serializes it: lowercase, default port dropped."""
+    scheme = (u.scheme or "").lower()
+    host = (u.hostname or "").lower()
+    if ":" in host:
+        host = f"[{host}]"
+    port = u.port
+    if port is None or port == {"http": 80, "https": 443}.get(scheme):
+        return f"{scheme}://{host}"
+    return f"{scheme}://{host}:{port}"
+
+
 def shell_page(session: dict | None) -> tuple[str, str | None]:
     """(html, framed origin or None) for the current session."""
     src = None
@@ -222,7 +237,7 @@ def shell_page(session: dict | None) -> tuple[str, str | None]:
         src = expand_page_url(session["page_url"])
     if src:
         u = urllib.parse.urlparse(src)
-        origin = f"{u.scheme}://{u.netloc}"
+        origin = canonical_origin(u)
     html = (
         _SHELL_HTML.replace("__COVER__", COVER_TEXT)
         .replace("__SRC__", _js_str(src))

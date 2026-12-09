@@ -592,3 +592,27 @@ def test_shell_listener_serves_root_only(s, monkeypatch):
         assert "http://ws-host" not in call("GET", "/")[1]
     finally:
         server.shutdown()
+
+
+def test_shell_origin_is_canonical_like_the_browser(monkeypatch):
+    for url, want in (
+        ("https://Example.com:443/x", "https://example.com"),
+        ("http://EXAMPLE.com:80/", "http://example.com"),
+        ("http://Host:9432/", "http://host:9432"),
+        ("http://[::1]:8080/", "http://[::1]:8080"),
+    ):
+        _, origin = sup.shell_page({**GUARDED, "page_url": url})
+        assert origin == want, url
+
+
+def test_shell_covers_again_when_the_frame_loads_a_new_document():
+    html, _ = sup.shell_page({**GUARDED, "page_url": "http://h.example/"})
+    assert 'addEventListener("load",function(){last=0;cover.className=""})' in html
+
+
+def test_unresolvable_workspace_host_is_a_setup_error(monkeypatch):
+    monkeypatch.delenv("AW_WORKSPACE_HOST", raising=False)
+    with pytest.raises(sup.SessionError, match="AW_WORKSPACE_HOST"):
+        sup.parse_session({**GUARDED})
+    monkeypatch.setenv("AW_WORKSPACE_HOST", "ws-host")
+    assert sup.parse_session({**GUARDED})["page_guard"] == "heartbeat"

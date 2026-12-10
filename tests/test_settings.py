@@ -62,7 +62,7 @@ def test_page_guard_default_and_heartbeat_with_workspace_host_placeholder():
 @pytest.mark.parametrize("patch", [
     {"page_url": "http://example.com/"},
     {"page_guard": "off"},
-    {"page_url": "https://example.com/?k=1"},
+    {"page_url": "https://example.com/#k"},
     {"page_url": "https://user:pw@example.com/"},
 ])
 def test_page_auth_secret_requires_https_heartbeat_and_clean_url(patch):
@@ -74,3 +74,12 @@ def test_page_auth_secret_requires_https_heartbeat_and_clean_url(patch):
 
 def test_page_auth_secret_empty_by_default_and_no_constraint():
     assert settings.validate({"page_url": "http://example.com/"})["page_auth_secret"] == ""
+
+
+def test_page_auth_secret_accepts_a_query_but_not_a_fragment_or_credentials():
+    cfg = {**GOOD, "page_url": "https://api.example.com/api/apps/the-aw-office/?source=live",
+           "page_auth_secret": "office_key", "page_guard": "heartbeat"}
+    assert settings.validate(cfg)["page_url"].endswith("?source=live")
+    for bad in ("https://api.example.com/o/#x", "https://u:p@api.example.com/o/"):
+        with pytest.raises(SetupError):
+            settings.validate({**cfg, "page_url": bad})

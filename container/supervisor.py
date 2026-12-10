@@ -40,7 +40,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-API_VERSION = 4  # v4: optional session page_auth_key (loopback relay adds X-Api-Key)
+API_VERSION = 5  # v5: relay keeps the page query, injects the live-page heartbeat, drops frame-ancestors + SSE
 
 DISPLAY = os.environ.get("DISPLAY", ":99")
 PORT = int(os.environ.get("STREAMER_PORT", "8080"))
@@ -183,8 +183,8 @@ def parse_session(body: dict) -> dict:
             raise SessionError("field page_auth_key requires an https page_url")
         if out["page_guard"] != "heartbeat":
             raise SessionError("field page_auth_key requires page_guard heartbeat")
-        if parts.query or parts.fragment or parts.username or parts.password:
-            raise SessionError("page_url must not carry a query, fragment or credentials with page_auth_key")
+        if parts.fragment or parts.username or parts.password:
+            raise SessionError("page_url must not carry a fragment or credentials with page_auth_key")
     out["page_auth_key"] = key or None
     name = body.get("page_auth_secret")
     if name is not None and not isinstance(name, str):
@@ -267,7 +267,11 @@ def shell_page(session: dict | None) -> tuple[str, str | None]:
     src = None
     origin = None
     if session and session.get("page_guard") == "heartbeat":
-        src = RELAY_URL if session.get("page_auth_key") else expand_page_url(session["page_url"])
+        if session.get("page_auth_key"):
+            q = urllib.parse.urlparse(expand_page_url(session["page_url"]) or "").query
+            src = RELAY_URL + (f"?{q}" if q else "")  # the page reads its own location.search
+        else:
+            src = expand_page_url(session["page_url"])
     if src:
         u = urllib.parse.urlparse(src)
         origin = canonical_origin(u)
@@ -1020,7 +1024,43 @@ def relay_target(page_url: str, request_path: str) -> str | None:
     base = urllib.parse.urlparse(page_url)
     page_path = base.path or "/"
     upstream = page_path if path == "/" else page_path.rsplit("/", 1)[0] + path
+    if path == "/" and not query:
+        query = base.query  # the configured page's own query (e.g. ?source=live)
     return f"{canonical_origin(base)}{upstream}" + (f"?{query}" if query else "")
+
+
+HEARTBEAT_SHIM_PATH = "/__aw_heartbeat.js"
+# Pages that do not send their own heartbeat (the live Office view) get this
+# relay-served script. It posts the heartbeat only while the page itself
+# reports REAL live data (window.__office: live source, stream connected,
+# upstream ok), so the cover stays up on an outage, a demo or an error page.
+HEARTBEAT_SHIM = (
+    "(function(){setInterval(function(){try{var o=window.__office,s=o&&o.state;"
+    "if(s&&s.source==='live'&&s.connection==='live'&&s.upstream==='ok')"
+    "parent.postMessage({aw:'heartbeat'},'" + SHELL_URL.rstrip("/") + "')}catch(e){}},2000)})();"
+)
+_HEAD_RE = re.compile(rb"</head\s*>", re.IGNORECASE)
+
+
+def strip_frame_ancestors(csp: str) -> str:
+    """CSP without any frame-ancestors directive: the relay origin is ours and
+    is framed by our own shell, which the upstream cannot know about. The
+    header is a comma-separated policy list; each policy is filtered on its
+    own so one policy's other directives survive another's removal."""
+    policies = []
+    for policy in csp.split(","):
+        kept = [d.strip() for d in policy.split(";")
+                if d.strip() and not d.strip().lower().startswith("frame-ancestors")]
+        if kept:
+            policies.append("; ".join(kept))
+    return ", ".join(policies)
+
+
+def inject_heartbeat(html: bytes) -> bytes:
+    tag = f'<script src="{HEARTBEAT_SHIM_PATH}"></script>'.encode()
+    if _HEAD_RE.search(html):
+        return _HEAD_RE.sub(lambda m: tag + m.group(0), html, count=1)
+    return tag + html
 
 
 def make_relay_handler(sup: Supervisor):
@@ -1048,6 +1088,26 @@ def make_relay_handler(sup: Supervisor):
             page = expand_page_url(session["page_url"]) if session else None
             if not key or not page:
                 return self._bare(404)
+            if self.path == HEARTBEAT_SHIM_PATH:
+                data = HEARTBEAT_SHIM.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/javascript")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return self.wfile.write(data)
+            if "text/event-stream" in self.headers.get("Accept", ""):
+                # The relay buffers whole bodies, so a stream could never deliver a frame. Answer with an
+                # empty, closed stream: EventSource reconnects by itself without re-arming the Office's
+                # first-frame timer, which then falls back to polling (a 404 would make Office re-open the
+                # stream and reset that timer every time, so polling would never start).
+                data = b"retry: 3000\n\n"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return self.wfile.write(data)
             target = relay_target(page, self.path)
             if target is None:
                 return self._bare(404)
@@ -1074,6 +1134,10 @@ def make_relay_handler(sup: Supervisor):
                 if len(data) > RELAY_MAX_BYTES:
                     return self._bare(502)
                 headers = [(h, resp.getheader(h)) for h in RELAY_PASS_HEADERS if resp.getheader(h)]
+                headers = [(h, strip_frame_ancestors(v) if h == "content-security-policy" else v) for h, v in headers]
+                headers = [(h, v) for h, v in headers if v]
+                if self.path.split("?", 1)[0] == "/" and "text/html" in (resp.getheader("content-type") or ""):
+                    data = inject_heartbeat(data)
             except (OSError, http.client.HTTPException, ValueError):
                 return self._bare(502)
             finally:

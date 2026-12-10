@@ -573,8 +573,8 @@ def test_shell_listener_serves_root_only(s, monkeypatch):
     port = server.server_address[1]
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
-    def call(method, path):
-        req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method=method)
+    def call(method, path, headers=None):
+        req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method=method, headers=headers or {})
         try:
             with urllib.request.urlopen(req, timeout=5) as r:
                 return r.status, r.read().decode(), dict(r.headers)
@@ -629,10 +629,12 @@ AUTHED = {**GOOD, "page_guard": "heartbeat", "page_url": "https://api.example.co
 def test_parse_session_page_auth_key_rules():
     assert sup.parse_session(dict(GOOD))["page_auth_key"] is None
     assert sup.parse_session(dict(AUTHED))["page_auth_key"] == PAGE_KEY
+    q = {**AUTHED, "page_url": "https://api.example.com/api/apps/the-aw-office/?source=live"}
+    assert sup.parse_session(q)["page_auth_key"] == PAGE_KEY  # a query is fine
     for patch, field in (
         ({"page_url": "http://api.example.com/b/"}, "https"),
         ({"page_guard": "off"}, "heartbeat"),
-        ({"page_url": "https://api.example.com/b/?x=1"}, "query"),
+        ({"page_url": "https://api.example.com/b/#x"}, "fragment"),
         ({"page_auth_key": ""}, "page_auth_key"),
         ({"page_auth_key": 5}, "page_auth_key"),
     ):
@@ -674,6 +676,9 @@ def test_relay_target_stays_inside_the_prefix():
     assert t(f, "/") == "https://example.com/view/live.html"
     assert t(f, "/state") == "https://example.com/view/state"
     assert t("https://example.com", "/") == "https://example.com/"
+    q = "https://api.example.com/api/apps/the-aw-office/?source=live"
+    assert t(q, "/") == q  # root keeps the configured query
+    assert t(q, "/api/poll?source=live") == "https://api.example.com/api/apps/the-aw-office/api/poll?source=live"
     assert t(page, "/state?x=1") == "https://api.example.com/api/apps/office/broadcast/state?x=1"
     assert t("https://h.example/", "/a.js") == "https://h.example/a.js"
     for bad in ("/../x", "/%2e%2e/x", "/a/%2E%2E/b", "//evil.com/", "x", "/a\\b", "/./"):
@@ -720,8 +725,8 @@ def _relay(s):
     threading.Thread(target=server.serve_forever, daemon=True).start()
     port = server.server_address[1]
 
-    def call(method, path):
-        req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method=method)
+    def call(method, path, headers=None):
+        req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method=method, headers=headers or {})
         try:
             with urllib.request.urlopen(req, timeout=5) as r:
                 return r.status, r.read(), dict(r.headers)
@@ -739,14 +744,48 @@ def test_relay_adds_the_key_and_passes_a_clean_response(s, monkeypatch):
     try:
         code, body, headers = call("GET", "/state?q=1")
         assert code == 200 and body == b"<html>ok</html>"
-        assert "frame-ancestors" in headers["content-security-policy"] if "content-security-policy" in headers else \
-            "frame-ancestors" in headers["Content-Security-Policy"]
+        assert not any(k.lower() == "content-security-policy" for k in headers)  # only frame-ancestors: dropped
         assert "Set-Cookie" not in headers
         (method, path, sent), = up.requests
         assert (method, path) == ("GET", "/api/apps/office/broadcast/state?q=1")
         assert sent["X-Api-Key"] == PAGE_KEY and "Mozilla" in sent["User-Agent"]
         assert up.host == "api.example.com" and up.port == 443
         assert PAGE_KEY not in json.dumps({k: v for k, v in sent.items() if k != "X-Api-Key"})
+    finally:
+        server.shutdown()
+
+
+def test_relay_keeps_other_csp_directives_and_injects_the_heartbeat_into_the_root_page(s, monkeypatch):
+    up = _Upstream(monkeypatch, headers={"content-type": "text/html; charset=utf-8",
+                                         "content-security-policy": "frame-ancestors 'self'; img-src 'self'"},
+                   body=b"<html><head><title>x</title></head><body></body></html>")
+    s.put_session(sup.parse_session({**AUTHED, "page_url": "https://api.example.com/o/?source=live"}))
+    server, call = _relay(s)
+    try:
+        code, body, headers = call("GET", "/")
+        assert code == 200 and up.requests[0][1] == "/o/?source=live"
+        assert body.count(b'<script src="/__aw_heartbeat.js"></script></head>') == 1
+        assert headers["Content-Length"] == str(len(body))
+        assert headers["content-security-policy"] == "img-src 'self'"
+        # sub-resources are not rewritten
+        _, sub, _ = call("GET", "/app.js")
+        assert b"__aw_heartbeat" not in sub
+        # the shim is served by the relay itself, never fetched upstream
+        n = len(up.requests)
+        code, js, h = call("GET", "/__aw_heartbeat.js")
+        assert code == 200 and b"s.source==='live'" in js and b"http://127.0.0.1:8081" in js
+        assert len(up.requests) == n and PAGE_KEY.encode() not in js
+    finally:
+        server.shutdown()
+
+
+def test_relay_refuses_event_streams_without_calling_upstream(s, monkeypatch):
+    up = _Upstream(monkeypatch)
+    s.put_session(sup.parse_session(dict(AUTHED)))
+    server, call = _relay(s)
+    try:
+        assert call("GET", "/api/stream", headers={"Accept": "text/event-stream"})[0] == 404
+        assert up.requests == []
     finally:
         server.shutdown()
 

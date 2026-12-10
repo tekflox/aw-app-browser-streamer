@@ -33,7 +33,7 @@ aw-workspace-cli browser-streamer stop
 | `bitrate_kbps` | `4500` | constant bitrate; YouTube recommends 3000+ for 720p30, 5000+ for 1080p30 |
 | `audio_enabled` | `true` | stream the sound the page plays; `false` sends silence |
 | `audio_volume` | `100` | 0 to 200, percent of linear amplitude (50 = -6 dB, 200 = +6 dB, may clip); `0` mutes |
-| `page_guard` | `off` | `heartbeat` opens a neutral holding page and shows `page_url` in a covered frame, lifted only while the page sends origin-checked `postMessage` heartbeats (`{aw:"heartbeat"}`). A browser error page can then never reach the stream. `page_url` may contain `{workspace_host}`, expanded from the container's `AW_WORKSPACE_HOST` |
+| `page_guard` | `off` | `heartbeat` opens a neutral holding page and shows `page_url` in a covered frame, lifted only while the page sends origin-checked `postMessage` heartbeats (`{aw:"heartbeat"}`). A browser error page can then never reach the stream. With a `page_auth_secret`, `page_url` may carry a query (e.g. `?source=live`); the relay serves a heartbeat shim that posts only while the Office live page reports real live data. `page_url` may contain `{workspace_host}`, expanded from the container's `AW_WORKSPACE_HOST` |
 | `stream_autostart` | `false` | start when the workspace comes up |
 
 ## Status

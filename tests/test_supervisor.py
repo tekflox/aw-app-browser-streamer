@@ -128,6 +128,16 @@ def test_ffmpeg_argv_shape_cbr_keyframe_audio():
     assert sup.Pipeline.chromium_argv(GOOD, 1280, 720)[-1] == GOOD["page_url"]
 
 
+def test_software_render_flags_and_grab_queue():
+    ch = sup.Pipeline.chromium_argv(GOOD, 1280, 720)
+    assert "--use-angle=swiftshader" in ch and "--disable-gpu-compositing" in ch
+    for audio in (False, True):
+        ff = sup.Pipeline.ffmpeg_argv(GOOD, 1280, 720, audio=audio)
+        i = ff.index("x11grab")
+        assert ff[i - 3:i] == ["-thread_queue_size", sup.GRAB_QUEUE, "-f"]
+        assert int(sup.GRAB_QUEUE) * 1920 * 1080 * 4 <= 512 * 2**20  # raw-frame queue stays far below the 4 GiB limit
+
+
 def test_put_session_starts_and_is_idempotent(s):
     snap = s.put_session(dict(GOOD))
     assert snap["state"] == "starting" and "stream_key" not in json.dumps(snap)

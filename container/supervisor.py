@@ -73,6 +73,8 @@ PULSE_SINK = "streamer"
 # Chromium's paint -> x11grab path lags its audio by ~0.2 s (measured with a
 # flash+beep page), so the audio is delayed by the same constant to line up.
 AUDIO_DELAY_MS = int(os.environ.get("STREAMER_AUDIO_DELAY_MS", "215"))
+# Raw 1080p BGRA frames are ~8 MiB each: 32 queued = ~256 MiB, bounded well inside the 4 GiB container limit.
+GRAB_QUEUE = "32"
 
 BACKOFF_MIN_S = float(os.environ.get("STREAMER_BACKOFF_MIN_S", "2"))
 BACKOFF_MAX_S = float(os.environ.get("STREAMER_BACKOFF_MAX_S", "60"))
@@ -557,6 +559,9 @@ class Pipeline:
             "--use-gl=angle",
             "--use-angle=swiftshader",
             "--enable-unsafe-swiftshader",
+            # Software GL only: the GPU-process compositor is pure kernel churn on SwiftShader (measured 1.5x fps).
+            # Must become conditional if this container ever gets a real GPU.
+            "--disable-gpu-compositing",
             "--ignore-gpu-blocklist",
             "--disable-component-update",
             "--disable-extensions",
@@ -584,7 +589,7 @@ class Pipeline:
             "-loglevel", "warning",
             "-nostats",
             "-progress", "pipe:1",
-            "-f", "x11grab", "-draw_mouse", "0", "-framerate", str(fps), "-video_size", f"{w}x{h}", "-i", DISPLAY,
+            "-thread_queue_size", GRAB_QUEUE, "-f", "x11grab", "-draw_mouse", "0", "-framerate", str(fps), "-video_size", f"{w}x{h}", "-i", DISPLAY,
             *(
                 # The null sink's monitor is a clocked, always-flowing source
                 # (silence when nothing plays), so the ingest never starves.

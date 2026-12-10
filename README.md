@@ -78,6 +78,18 @@ aw-secrets --key--> plugin (memory) --PUT /session--> supervisor (memory) --argv
   because Chromium's paint to x11grab path lags its audio by that much.
 * Page reloads (CDP) do not drop audio; the sink outlives the page.
 
+## Software rendering
+
+The container has no GPU, so Chromium renders WebGL with SwiftShader
+(`--use-angle=swiftshader`) and runs with `--disable-gpu-compositing`: the
+GPU-process compositor otherwise adds kernel scheduling churn across all vCPUs
+(about 85% system time measured on the libkrun VM). On a synthetic scene sized
+like the AW Office (1080p, uncapped) this took 26 fps to 40 fps, on top of 14.5
+to 26 fps from turning MSAA off (done page-side by the Office's software-render
+mode). ffmpeg also gets `-thread_queue_size 512` before `x11grab`, so grab
+bursts do not drop frames. If this container ever gets a real GPU, the
+compositing flag must become conditional.
+
 ## The stream key
 
 It travels aw-secrets, plugin memory, the request body of `PUT /session`,

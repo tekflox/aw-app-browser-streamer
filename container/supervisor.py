@@ -557,6 +557,9 @@ class Pipeline:
             "--use-gl=angle",
             "--use-angle=swiftshader",
             "--enable-unsafe-swiftshader",
+            # Software GL only: the GPU-process compositor is pure kernel churn on SwiftShader (measured 1.5x fps).
+            # Must become conditional if this container ever gets a real GPU.
+            "--disable-gpu-compositing",
             "--ignore-gpu-blocklist",
             "--disable-component-update",
             "--disable-extensions",
@@ -584,7 +587,7 @@ class Pipeline:
             "-loglevel", "warning",
             "-nostats",
             "-progress", "pipe:1",
-            "-f", "x11grab", "-draw_mouse", "0", "-framerate", str(fps), "-video_size", f"{w}x{h}", "-i", DISPLAY,
+            "-thread_queue_size", "512", "-f", "x11grab", "-draw_mouse", "0", "-framerate", str(fps), "-video_size", f"{w}x{h}", "-i", DISPLAY,
             *(
                 # The null sink's monitor is a clocked, always-flowing source
                 # (silence when nothing plays), so the ingest never starves.

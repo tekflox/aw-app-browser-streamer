@@ -267,7 +267,11 @@ def shell_page(session: dict | None) -> tuple[str, str | None]:
     src = None
     origin = None
     if session and session.get("page_guard") == "heartbeat":
-        src = RELAY_URL if session.get("page_auth_key") else expand_page_url(session["page_url"])
+        if session.get("page_auth_key"):
+            q = urllib.parse.urlparse(expand_page_url(session["page_url"]) or "").query
+            src = RELAY_URL + (f"?{q}" if q else "")  # the page reads its own location.search
+        else:
+            src = expand_page_url(session["page_url"])
     if src:
         u = urllib.parse.urlparse(src)
         origin = canonical_origin(u)
@@ -1039,10 +1043,17 @@ _HEAD_RE = re.compile(rb"</head\s*>", re.IGNORECASE)
 
 
 def strip_frame_ancestors(csp: str) -> str:
-    """CSP without its frame-ancestors directive: the relay origin is ours and
-    is framed by our own shell, which the upstream cannot know about."""
-    kept = [d for d in csp.split(";") if d.strip() and not d.strip().lower().startswith("frame-ancestors")]
-    return ";".join(kept).strip()
+    """CSP without any frame-ancestors directive: the relay origin is ours and
+    is framed by our own shell, which the upstream cannot know about. The
+    header is a comma-separated policy list; each policy is filtered on its
+    own so one policy's other directives survive another's removal."""
+    policies = []
+    for policy in csp.split(","):
+        kept = [d.strip() for d in policy.split(";")
+                if d.strip() and not d.strip().lower().startswith("frame-ancestors")]
+        if kept:
+            policies.append("; ".join(kept))
+    return ", ".join(policies)
 
 
 def inject_heartbeat(html: bytes) -> bytes:
@@ -1086,7 +1097,17 @@ def make_relay_handler(sup: Supervisor):
                 self.end_headers()
                 return self.wfile.write(data)
             if "text/event-stream" in self.headers.get("Accept", ""):
-                return self._bare(404)  # the relay buffers whole bodies: a stream could never deliver a frame
+                # The relay buffers whole bodies, so a stream could never deliver a frame. Answer with an
+                # empty, closed stream: EventSource reconnects by itself without re-arming the Office's
+                # first-frame timer, which then falls back to polling (a 404 would make Office re-open the
+                # stream and reset that timer every time, so polling would never start).
+                data = b"retry: 3000\n\n"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return self.wfile.write(data)
             target = relay_target(page, self.path)
             if target is None:
                 return self._bare(404)

@@ -779,12 +779,26 @@ def test_relay_keeps_other_csp_directives_and_injects_the_heartbeat_into_the_roo
         server.shutdown()
 
 
-def test_relay_refuses_event_streams_without_calling_upstream(s, monkeypatch):
+def test_csp_policy_list_is_filtered_per_policy():
+    f = sup.strip_frame_ancestors
+    assert f("frame-ancestors 'self', img-src 'none'") == "img-src 'none'"
+    assert f("img-src 'self'; frame-ancestors 'self', script-src 'self'") == "img-src 'self', script-src 'self'"
+    assert f("frame-ancestors 'self'") == ""
+
+
+def test_shell_frames_the_relay_with_the_configured_query():
+    q = {**AUTHED, "page_url": "https://api.example.com/o/?source=live&n=5"}
+    assert f'"http://127.0.0.1:{sup.RELAY_PORT}/?source=live&n=5"' in sup.shell_page(q)[0].replace("\\u0026", "&")
+    assert f'"http://127.0.0.1:{sup.RELAY_PORT}/"' in sup.shell_page(AUTHED)[0]
+
+
+def test_relay_answers_event_streams_with_an_empty_closed_stream_without_calling_upstream(s, monkeypatch):
     up = _Upstream(monkeypatch)
     s.put_session(sup.parse_session(dict(AUTHED)))
     server, call = _relay(s)
     try:
-        assert call("GET", "/api/stream", headers={"Accept": "text/event-stream"})[0] == 404
+        code, body, h = call("GET", "/api/stream", headers={"Accept": "text/event-stream"})
+        assert code == 200 and h["Content-Type"] == "text/event-stream" and b"data:" not in body and b"event:" not in body
         assert up.requests == []
     finally:
         server.shutdown()

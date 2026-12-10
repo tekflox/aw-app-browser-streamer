@@ -134,7 +134,8 @@ def test_software_render_flags_and_grab_queue():
     for audio in (False, True):
         ff = sup.Pipeline.ffmpeg_argv(GOOD, 1280, 720, audio=audio)
         i = ff.index("x11grab")
-        assert ff[i - 3:i] == ["-thread_queue_size", "512", "-f"]
+        assert ff[i - 3:i] == ["-thread_queue_size", sup.GRAB_QUEUE, "-f"]
+        assert int(sup.GRAB_QUEUE) * 1920 * 1080 * 4 <= 512 * 2**20  # raw-frame queue stays far below the 4 GiB limit
 
 
 def test_put_session_starts_and_is_idempotent(s):

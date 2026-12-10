@@ -86,8 +86,8 @@ GPU-process compositor otherwise adds kernel scheduling churn across all vCPUs
 (about 85% system time measured on the libkrun VM). On a synthetic scene sized
 like the AW Office (1080p, uncapped) this took 26 fps to 40 fps, on top of 14.5
 to 26 fps from turning MSAA off (done page-side by the Office's software-render
-mode). ffmpeg also gets `-thread_queue_size 512` before `x11grab`, so grab
-bursts do not drop frames. If this container ever gets a real GPU, the
+mode). ffmpeg also gets `-thread_queue_size 32` before `x11grab` (about 256 MiB of raw 1080p
+frames at most), so short grab bursts do not drop frames. If this container ever gets a real GPU, the
 compositing flag must become conditional.
 
 ## The stream key
